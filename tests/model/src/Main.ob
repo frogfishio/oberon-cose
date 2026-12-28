@@ -1,0 +1,32 @@
+MODULE Main;
+(* Writes the cases of tests/cases, made by hand, and of tests/seeded, made at random, with Model:
+
+     cose-model FOLDER
+
+   FOLDER must hold cases/src, seeded/src and judge. The program runs in the folder of the library.
+   judge gets every signature that the model makes or judges, for OpenSSL to say the same: see same.sh. *)
+IMPORT O := Output, C := Checks, ByHand, AtRandom, T := Tree, M := Model, Text, Process, Console := IO.Console, F := IO.Files, IO;
+
+PROCEDURE Begin(package: STRING);
+BEGIN
+  O.Begin(package); T.Reset;
+  O.Constant("P256", T.Encode(M.Entries(C.key[C.P256]))); O.Constant("P384", T.Encode(M.Entries(C.key[C.P384])));
+  O.Constant("Example", T.Encode(M.Entries(C.key[C.Example]))); O.Constant("Secret", C.key[C.ExampleMac].secret);
+  O.Start
+END Begin;
+
+PROCEDURE main(): INTEGER;
+VAR folder: STRING; client: BYTES; report: F.Report; k: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, folder) = Process.Ok); O.Into(folder);
+  ASSERT(F.ReadAll("tests/cases/src/Main.ob", 100000, client, report) = IO.Ok);
+  FOR k := 0 TO C.Keys - 1 DO O.Key(k, C.key[k]) END;
+  (* The seeded cases draw the first random numbers, and the keys of the other package the rest. *)
+  Begin("seeded"); AtRandom.Write; O.End(client);
+  Begin("cases");
+  ByHand.Signing; ByHand.Published; ByHand.Pairs; ByHand.Algorithms; ByHand.Headers; ByHand.Frame; ByHand.Lies; ByHand.Nesting;
+  ByHand.Keys; ByHand.Strict; O.End(client);
+  O.Finish; ASSERT(Console.PrintLine(Text.FromInt(O.judged) + " signatures to judge") = IO.Ok)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,282 @@
+MODULE Main;
+
+(* The interface, its limits, and hostile input. tests/cases compares with a second implementation. *)
+IMPORT Managed := Bytes.Managed, Text, Random, Crypto.Ed25519, Crypto.ECDSA, Crypto.HMAC256,
+  COSE, COSE.Keys, COSE.Mac0, COSE.Strict;
+
+CONST
+  (* An example of the COSE working group with its public key: see tests/model. *)
+  Example = "d28443a10126a10442313154546869732069732074686520636f6e74656e742e58408eb33e4ca31d1c465ab05aac34cc6b23d58fef5c083106c4d25a91aef0b0117e2af9a291aa32e14ab834dc56ed2a223444547e01f11d3b0916e5a4c345cacb36"::bytes;
+  ExampleKey = "a401022001215820bac5b11cad8f99f9c72b05cf4b9e26d244dc189f745228255a219a86d6a09eff22582020138bf82dc1b6d562be0fa54ab7804a3a64b6d72ccfed6b6fb6ed28bbfc117e"::bytes;
+
+VAR
+  signer: Ed25519.PrivateKey; public: Ed25519.PublicKey; any: Keys.PublicKey;
+  secret: HMAC256.Key;
+  none: BYTES;
+  nothing: COSE.UnverifiedHeaders;
+
+PROCEDURE Hex(text: ARRAY OF BYTE): BYTES;
+VAR data: ARRAY 512 OF BYTE; value: BYTES; i: INTEGER;
+
+  PROCEDURE Digit(c: INTEGER): INTEGER;
+  BEGIN
+    IF c >= 97 THEN DEC(c, 87) ELSE DEC(c, 48) END;
+    RETURN c
+  END Digit;
+
+BEGIN
+  FOR i := 0 TO LEN(text) DIV 2 - 1 DO data[i] := 16*Digit(text[2*i]) + Digit(text[2*i + 1]) END;
+  ASSERT(Managed.Freeze(data, LEN(text) DIV 2, value) = Managed.Ok);
+  RETURN value
+END Hex;
+
+PROCEDURE One(value: INTEGER): BYTES;
+VAR b: ARRAY 1 OF BYTE;
+BEGIN b[0] := value; RETURN BYTES(b) END One;
+
+PROCEDURE Many(value, count: INTEGER): BYTES;
+VAR block: ARRAY 4096 OF BYTE; whole, rest: BYTES; i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := value END;
+  WHILE count >= LEN(block) DO whole := whole + BYTES(block); DEC(count, LEN(block)) END;
+  ASSERT(Managed.Freeze(block, count, rest) = Managed.Ok);
+  RETURN whole + rest
+END Many;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR block: ARRAY 4096 OF BYTE; whole, rest: BYTES; i, used: INTEGER;
+BEGIN
+  used := 0;
+  FOR i := start TO start + count - 1 DO
+    IF used = LEN(block) THEN whole := whole + BYTES(block); used := 0 END;
+    block[used] := data[i]; INC(used)
+  END;
+  ASSERT(Managed.Freeze(block, used, rest) = Managed.Ok);
+  RETURN whole + rest
+END Part;
+
+(* message with another unprotected header in place of the empty one at offset at. *)
+PROCEDURE WithLoose(message: BYTES; at: INTEGER; loose: BYTES): BYTES;
+BEGIN
+  ASSERT(message[at] = 0A0H);
+  RETURN Part(message, 0, at) + (loose + Part(message, at + 1, LEN(message) - at - 1))
+END WithLoose;
+
+PROCEDURE Setup;
+VAR data: ARRAY 32 OF BYTE; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 31 DO data[i] := 3*i + 1 END;
+  ASSERT(Ed25519.ImportPrivate(data, signer) = Ed25519.Ok);
+  ASSERT(Ed25519.PublicOf(signer, public) = Ed25519.Ok);
+  Keys.FromEd25519(public, any);
+  ASSERT(HMAC256.LoadKey(secret, data) = HMAC256.Ok)
+END Setup;
+
+PROCEDURE Easy;
+VAR message, payload, mark, again: BYTES; key: Keys.PublicKey; prime: ECDSA.PublicKey; i, j: INTEGER;
+BEGIN
+  mark := BYTES("before"::bytes);
+  ASSERT(COSE.Sign(signer, BYTES("hello"::bytes), message) = COSE.Ok);
+  ASSERT((COSE.Verify(public, message, payload) = COSE.Ok) & (payload = BYTES("hello"::bytes)));
+  ASSERT(Mac0.Sign(secret, BYTES("hello"::bytes), again) = COSE.Ok);
+  ASSERT((Mac0.Verify(secret, again, payload) = COSE.Ok) & (payload = BYTES("hello"::bytes)));
+  payload := mark;
+  ASSERT((COSE.Verify(public, again, payload) = COSE.Unsupported) & (payload = mark));
+  ASSERT((Mac0.Verify(secret, message, payload) = COSE.Unsupported) & (payload = mark));
+  (* ECDSA *)
+  ASSERT(Keys.Read(Hex(ExampleKey), key) = Keys.Ok);
+  ASSERT(ECDSA.ImportPublic(One(4) + (Part(Hex(ExampleKey), 8, 32) + Part(Hex(ExampleKey), 43, 32)), prime) = ECDSA.Ok);
+  ASSERT((COSE.VerifyECDSA(prime, Hex(Example), payload) = COSE.Ok) & (payload = BYTES("This is the content."::bytes)));
+  payload := mark;
+  ASSERT((COSE.VerifyECDSA(prime, message, payload) = COSE.WrongAlgorithm) & (payload = mark));
+  ASSERT((COSE.Verify(public, Hex(Example), payload) = COSE.WrongAlgorithm) & (payload = mark));
+  (* Every status has a sentence of its own. *)
+  FOR i := COSE.Ok TO COSE.Attached + 1 DO
+    FOR j := COSE.Ok TO i - 1 DO ASSERT(COSE.Describe(i) # COSE.Describe(j)) END
+  END
+END Easy;
+
+PROCEDURE UnsetKeys;
+VAR noSigner: Ed25519.PrivateKey; noPublic: Ed25519.PublicKey; noPrime: ECDSA.PublicKey; noSecret: HMAC256.Key; noKey, key: Keys.PublicKey;
+    message, tagged, result, mark: BYTES; opened: COSE.Opened;
+BEGIN
+  mark := BYTES("before"::bytes); result := mark;
+  ASSERT(COSE.Sign(signer, none, message) = COSE.Ok); ASSERT(Mac0.Sign(secret, none, tagged) = COSE.Ok);
+  ASSERT(COSE.Sign(noSigner, none, result) = COSE.InvalidKey);
+  ASSERT(Strict.Sign(noSigner, "a/b", none, none, result) = COSE.InvalidKey);
+  ASSERT(Mac0.Sign(noSecret, none, result) = COSE.InvalidKey);
+  ASSERT(COSE.Verify(noPublic, message, result) = COSE.InvalidKey);
+  ASSERT(COSE.VerifyECDSA(noPrime, message, result) = COSE.InvalidKey);
+  ASSERT(COSE.VerifyWith(noKey, message, none, opened) = COSE.InvalidKey);
+  ASSERT(Mac0.Verify(noSecret, tagged, result) = COSE.InvalidKey);
+  ASSERT(Strict.Sign(signer, "a/b", none, none, message) = COSE.Ok);
+  ASSERT(Strict.Verify(noPublic, "a/b", message, none, result) = COSE.InvalidKey);
+  ASSERT(Strict.Sign(signer, "", none, none, result) = COSE.Unsupported);
+  ASSERT((Keys.Write(noKey, result) = Keys.InvalidKey) & (Keys.AlgorithmOf(noKey) = 0));
+  Keys.FromEd25519(noPublic, key); ASSERT(Keys.Write(key, result) = Keys.InvalidKey);
+  Keys.FromECDSA(noPrime, key); ASSERT(Keys.Write(key, result) = Keys.InvalidKey);
+  ASSERT(result = mark)
+END UnsetKeys;
+
+(* What Strict signs, written out by hand from RFC 9052, 4.4: the additional data comes before the payload. *)
+PROCEDURE StrictBytes;
+BEGIN
+  ASSERT(Strict.Protected("a/b") = Hex("a201270363612f62"::bytes));
+  ASSERT(Strict.ToBeSigned("a/b", BYTES("x"::bytes), BYTES("yz"::bytes)) = Hex("846a5369676e61747572653148a201270363612f6242797a4178"::bytes))
+END StrictBytes;
+
+(* What stands in the unprotected header can be seen before the check, and is never in Opened. *)
+PROCEDURE Unverified;
+VAR message: BYTES; options: COSE.SignOptions; seen, before: COSE.UnverifiedHeaders; opened: COSE.Opened;
+BEGIN
+  options.keyId := BYTES("k1"::bytes); options.contentType := "a/b"; options.detached := TRUE;
+  ASSERT(COSE.SignWith(signer, BYTES("x"::bytes), options, message) = COSE.Ok);
+  ASSERT(COSE.PeekUnverified(message, seen) = COSE.Ok);
+  ASSERT((seen.keyId = options.keyId) & (seen.contentType = "a/b") & (seen.contentFormat = -1) & seen.detached);
+  ASSERT((seen.algorithm = COSE.EdDSA) & (seen.kind = COSE.Sign1Tag));
+
+  ASSERT(COSE.Sign(signer, BYTES("x"::bytes), message) = COSE.Ok);
+  message := WithLoose(message, 6, Hex("a2044161031832"::bytes));
+  ASSERT(COSE.PeekUnverified(message, seen) = COSE.Ok);
+  ASSERT((seen.keyId = BYTES("a"::bytes)) & (seen.contentType = "") & (seen.contentFormat = 50) & ~seen.detached);
+  ASSERT(COSE.VerifyWith(any, message, none, opened) = COSE.Ok);
+  ASSERT((LEN(opened.keyId) = 0) & (opened.contentType = "") & (opened.contentFormat = -1) & (opened.payload = BYTES("x"::bytes)));
+
+  before := seen;
+  ASSERT(COSE.PeekUnverified(Part(message, 0, 9), seen) = COSE.Truncated);
+  ASSERT((seen.keyId = before.keyId) & (seen.contentFormat = 50));
+  (* An algorithm in the unprotected header is not one. *)
+  ASSERT(COSE.PeekUnverified(Hex("8440a101274040"::bytes), seen) = COSE.Ok);
+  ASSERT((seen.algorithm = 0) & (seen.kind = COSE.Untagged))
+END Unverified;
+
+PROCEDURE Limits;
+VAR message, header, mark: BYTES; options: COSE.SignOptions; opened: COSE.Opened; key: Keys.PublicKey; i, room: INTEGER;
+BEGIN
+  mark := BYTES("before"::bytes);
+  (* The protected header: a map of two, an algorithm, and an identifier behind four bytes of its own. *)
+  options.keyId := Many(1, COSE.MaxHeader - 7);
+  ASSERT(COSE.SignWith(signer, none, options, message) = COSE.Ok);
+  ASSERT(COSE.VerifyWith(any, message, none, opened) = COSE.Ok);
+  ASSERT((LEN(opened.protected) = COSE.MaxHeader) & (opened.keyId = options.keyId));
+  options.keyId := Many(1, COSE.MaxHeader - 6); message := mark;
+  ASSERT((COSE.SignWith(signer, none, options, message) = COSE.TooLarge) & (message = mark));
+  ASSERT((Mac0.SignWith(secret, none, options, message) = COSE.TooLarge) & (message = mark));
+  (* A protected header of one byte too many, before its bytes are looked at. *)
+  ASSERT(COSE.PeekUnverified(Hex("84594001"::bytes), nothing) = COSE.TooLarge);
+  ASSERT(COSE.PeekUnverified(Hex("84594000"::bytes), nothing) = COSE.Truncated);
+
+  (* The unprotected header, with much and with nothing behind it. *)
+  ASSERT(Mac0.Sign(secret, none, message) = COSE.Ok);
+  FOR room := 0 TO 1 DO
+    header := Hex("a10459"::bytes) + (One((COSE.MaxHeader - 5 + room) DIV 256) + (One((COSE.MaxHeader - 5 + room) MOD 256) + Many(7, COSE.MaxHeader - 5 + room)));
+    ASSERT(LEN(header) = COSE.MaxHeader + room);
+    ASSERT(Mac0.VerifyWith(secret, WithLoose(message, 6, header), none, opened) = COSE.TooLarge * room)
+  END;
+
+  (* Labels: 1 in the protected header and the rest in the other. *)
+  FOR room := 0 TO 1 DO
+    header := Hex("b8"::bytes) + One(COSE.MaxLabels - 1 + room);
+    FOR i := 1 TO COSE.MaxLabels - 1 + room DO header := header + (Hex("1901"::bytes) + (One(i) + One(0))) END;
+    ASSERT(Mac0.VerifyWith(secret, WithLoose(message, 6, header), none, opened) = COSE.TooLarge * room)
+  END;
+
+  key := any; key.id := Many(2, COSE.MaxHeader - 256);
+  ASSERT(Keys.Write(key, message) = Keys.Ok);
+  ASSERT((Keys.Read(message, key) = Keys.Ok) & (LEN(key.id) = COSE.MaxHeader - 256));
+  key.id := Many(2, COSE.MaxHeader - 255); message := mark;
+  ASSERT((Keys.Write(key, message) = Keys.TooLarge) & (message = mark))
+END Limits;
+
+(* No cut and no change of one byte is accepted, whatever the byte becomes. tests/bits does it with Ed25519. *)
+PROCEDURE Damage;
+VAR tagged, bad, payload, mark: BYTES; at, value: INTEGER;
+BEGIN
+  mark := BYTES("before"::bytes); payload := mark;
+  ASSERT(Mac0.Sign(secret, BYTES("hello"::bytes), tagged) = COSE.Ok);
+  FOR at := 0 TO LEN(tagged) - 1 DO
+    ASSERT(Mac0.Verify(secret, Part(tagged, 0, at), payload) = COSE.Truncated);
+    FOR value := 0 TO 255 DO
+      IF value # tagged[at] THEN
+        bad := Part(tagged, 0, at) + (One(value) + Part(tagged, at + 1, LEN(tagged) - at - 1));
+        ASSERT(Mac0.Verify(secret, bad, payload) # COSE.Ok)
+      END
+    END
+  END;
+  ASSERT(payload = mark)
+END Damage;
+
+(* A tag that ends in a zero, without that zero: filled up with zeros again it would be right. *)
+PROCEDURE ShortTag;
+VAR message, bad, payload: BYTES; i, size: INTEGER;
+BEGIN
+  i := 0;
+  REPEAT
+    ASSERT(Mac0.Sign(secret, One(i DIV 256) + One(i MOD 256), message) = COSE.Ok); INC(i); size := LEN(message)
+  UNTIL message[size - 1] = 0;
+  ASSERT(message[size - 33] = 32);
+  bad := Part(message, 0, size - 33) + (One(31) + Part(message, size - 32, 31));
+  ASSERT(message[size - 34] = 58H);
+  ASSERT(Mac0.Verify(secret, bad, payload) = COSE.NotAuthentic)
+END ShortTag;
+
+(* Work grows with the size of the message alone. A quadratic step would take minutes here. *)
+PROCEDURE Big;
+VAR message, payload, back, pieces, nest: BYTES; opened: COSE.Opened; i, want: INTEGER; block: ARRAY 4096 OF BYTE;
+BEGIN
+  payload := Many(5, 8000000);
+  ASSERT(Mac0.Sign(secret, payload, message) = COSE.Ok);
+  ASSERT((Mac0.Verify(secret, message, back) = COSE.Ok) & (back = payload));
+
+  (* A payload in two million pieces, each one byte or none. *)
+  FOR i := 0 TO LEN(block) DIV 4 - 1 DO block[4*i] := 41H; block[4*i + 1] := 5; block[4*i + 2] := 40H; block[4*i + 3] := 40H END;
+  FOR i := 1 TO 650 DO pieces := pieces + BYTES(block) END;
+  payload := Many(5, 650*1024);
+  ASSERT(Mac0.Sign(secret, payload, back) = COSE.Ok);
+  message := Part(back, 0, 7) + (One(5FH) + (pieces + (One(0FFH) + Part(back, LEN(back) - 34, 34))));
+  ASSERT(Mac0.VerifyWith(secret, message, none, opened) = COSE.Ok);
+  ASSERT(opened.payload = payload);
+
+  (* Nesting without an end, and no end at all. *)
+  nest := Hex("81829fa1bfc1d85f"::bytes);
+  FOR i := 0 TO LEN(nest) - 1 DO
+    message := Hex("d18443a10105"::bytes) + (Hex("a11863"::bytes) + Many(nest[i], 1000000));
+    (* The last is a string in pieces, and a piece cannot be in pieces itself. *)
+    IF i < LEN(nest) - 1 THEN want := COSE.TooLarge ELSE want := COSE.Syntax END;
+    ASSERT(Mac0.VerifyWith(secret, message, none, opened) = want);
+    ASSERT(Mac0.VerifyWith(secret, Many(nest[i], 1000000), none, opened) # COSE.Ok);
+    ASSERT(Keys.Read(message, any) # COSE.Ok)
+  END
+END Big;
+
+(* Bytes without sense, and with a little. Nothing traps and nothing is accepted. *)
+PROCEDURE Noise;
+VAR r: Random.State; data: ARRAY 64 OF BYTE; message, heads: BYTES; opened: COSE.Opened; seen: COSE.UnverifiedHeaders; key: Keys.PublicKey;
+    i, j, count, value: INTEGER;
+BEGIN
+  heads := Hex("d1d28440435820a00126270405a1a201020304ff5f7f9fbff6f818191a1b5b6180"::bytes);
+  Random.Seed(r, 9052);
+  FOR i := 1 TO 60000 DO
+    ASSERT(Random.Below(r, LEN(data) + 1, count));
+    FOR j := 0 TO count - 1 DO
+      ASSERT(Random.Below(r, 256, value));
+      (* Half of all bytes are the heads that matter. *)
+      IF value >= 128 THEN value := heads[value MOD 32] END;
+      data[j] := value
+    END;
+    IF ODD(i) & (count > 6) THEN data[0] := 0D1H; data[1] := 84H; data[2] := 43H; data[3] := 0A1H; data[4] := 1; data[5] := 5 END;
+    ASSERT(Managed.Freeze(data, count, message) = Managed.Ok);
+    ASSERT(Mac0.VerifyWith(secret, message, none, opened) # COSE.Ok);
+    ASSERT(COSE.VerifyWith(any, message, none, opened) # COSE.Ok);
+    ASSERT((COSE.PeekUnverified(message, seen) = COSE.Ok) = (COSE.ErrorAt(message) = -1));
+    ASSERT(COSE.ErrorAt(message) <= count);
+    ASSERT(Keys.Read(message, key) # Keys.Ok)
+  END
+END Noise;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Setup; Easy; UnsetKeys; StrictBytes; Unverified; Limits; ShortTag; Damage; Big; Noise;
+  RETURN 0
+END main;
+END Main.

@@ -1,0 +1,289 @@
+MODULE COSE.Internal.Message;
+
+(* Private to this package. Reads and writes the frame that COSE_Sign1 and COSE_Mac0 share: an
+   array of protected header, unprotected header, payload and signature. The strings are cut
+   out of the message as they came. Nothing here checks a signature. *)
+IMPORT Bytes, Managed := Bytes.Managed, C := CBOR, U := Bits.U64, E := COSE.Internal.Entries, Strings := Text;
+
+CONST
+  Ok* = E.Ok; Syntax* = E.Syntax; Truncated* = E.Truncated; Unsupported* = E.Unsupported; TooLarge* = E.TooLarge;
+  WrongAlgorithm* = 5; NotAuthentic* = 6; InvalidKey* = 7; Detached* = 8; Attached* = 9;
+
+  (* Tags, which also tell the two kinds of message apart. *)
+  Untagged* = 0; Mac0* = 17; Sign1* = 18;   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* Header labels of RFC 9052, 3.1. *)
+  Algorithm = 1; Critical = 2; ContentType = 3; KeyId = 4; IV = 5; PartialIV = 6;
+
+  (* Major types of RFC 8949, 3.1, as they stand in the first three bits of an item. The kinds of CBOR are other
+     numbers. *)
+  ByteStrings = 2; Arrays = 4; Tags = 6; Others = 7;   (* 7: simple values, floats and the break *)
+
+  Endless = 31;         (* additional information of an indefinite length and of the break. LIMITS.md#fixed-by-the-standard *)
+  Largest = 9223372036854775807;   (* LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  Headers* = RECORD
+    algorithm*: INTEGER;      (* 0 when there is none *)
+    contentType*: STRING;     (* empty when there is none *)
+    contentFormat*: INTEGER;  (* -1 when there is none *)
+    keyId*: BYTES             (* empty when there is none *)
+  END;
+
+  Parts* = RECORD
+    kind*: INTEGER;           (* Untagged, Mac0 or Sign1 *)
+    protected*: BYTES;        (* what the protected byte string holds *)
+    signed*, loose*: Headers; (* from the protected and the unprotected header *)
+    detached*: BOOLEAN;
+    payload*, signature*: BYTES
+  END;
+
+  (* What a right signature covers, and nothing else. *)
+  Opened* = RECORD
+    payload*: BYTES;
+    contentType*: STRING;     (* empty when there is none *)
+    contentFormat*: INTEGER;  (* a content type given as a number, or -1 *)
+    keyId*: BYTES;            (* empty when there is none *)
+    protected*: BYTES         (* the protected header, a CBOR map, for entries of your own *)
+  END;
+
+  Head = RECORD major, info, count: INTEGER END;
+
+  (* Gathers BYTES in blocks, so that many small pieces stay cheap. *)
+  Gather* = RECORD block: ARRAY 4096 OF BYTE; used: INTEGER; value: BYTES END;   (* LIMITS.md#blocks-for-copying *)
+
+PROCEDURE Flush(VAR g: Gather);
+VAR piece: BYTES;
+BEGIN
+  IF g.used > 0 THEN
+    ASSERT(Managed.Freeze(g.block, g.used, piece) = Managed.Ok);
+    g.value := g.value + piece; g.used := 0
+  END
+END Flush;
+
+PROCEDURE AddRange*(VAR g: Gather; data: BYTES; start, count: INTEGER);
+VAR part: Bytes.Range;
+BEGIN
+  part.start := start;
+  WHILE count > 0 DO
+    IF g.used = LEN(g.block) THEN Flush(g) END;
+    part.count := LEN(g.block) - g.used;
+    IF part.count > count THEN part.count := count END;
+    ASSERT(Managed.CopyFrom(data, part, g.block, g.used));
+    INC(g.used, part.count); INC(part.start, part.count); DEC(count, part.count)
+  END
+END AddRange;
+
+(* A head with the shortest argument. kind is one of CBOR, such as C.Array. *)
+PROCEDURE AddHead*(VAR g: Gather; kind, count: INTEGER);
+BEGIN
+  IF g.used + 9 > LEN(g.block) THEN Flush(g) END;   (* LIMITS.md#blocks-for-copying *)
+  ASSERT(C.WriteHead(g.block, g.used, kind, U.FromWord(count)) = C.Ok)
+END AddHead;
+
+PROCEDURE AddInteger*(VAR g: Gather; value: INTEGER);
+BEGIN
+  IF value >= 0 THEN AddHead(g, C.Unsigned, value) ELSE AddHead(g, C.Negative, -1 - value) END
+END AddInteger;
+
+(* A string: kind is C.ByteString or C.String. *)
+PROCEDURE AddString*(VAR g: Gather; kind: INTEGER; data: BYTES);
+BEGIN AddHead(g, kind, LEN(data)); AddRange(g, data, 0, LEN(data)) END AddString;
+
+PROCEDURE Gathered*(VAR g: Gather): BYTES;
+BEGIN Flush(g); RETURN g.value END Gathered;
+
+(* The head at offset at. Counts over the range of INTEGER become the largest one. *)
+PROCEDURE ReadHead(message: BYTES; VAR at: INTEGER; VAR h: Head): INTEGER;
+VAR status, width, i: INTEGER;
+BEGIN
+  status := Ok;
+  IF at = LEN(message) THEN status := Truncated
+  ELSE
+    h.major := message[at] DIV 32; h.info := message[at] MOD 32; h.count := 0; width := 0;
+    IF h.info < 24 THEN h.count := h.info   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF h.info < 28 THEN width := LSL(1, h.info - 24)   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF h.info < Endless THEN status := Syntax END;
+    IF status # Ok THEN
+    ELSIF width > LEN(message) - at - 1 THEN status := Truncated
+    ELSE
+      FOR i := at + 1 TO at + width DO
+        IF h.count > Largest DIV 256 THEN h.count := Largest ELSE h.count := 256*h.count + message[i] END   (* LIMITS.md#fixed-by-the-standard *)
+      END;
+      INC(at, 1 + width)
+    END
+  END;
+  RETURN status
+END ReadHead;
+
+(* The byte string at offset at, in one piece or in many. at stays on a failure. *)
+PROCEDURE ReadString(message: BYTES; VAR at: INTEGER; limit: INTEGER; VAR value: BYTES): INTEGER;
+VAR g: Gather; h: Head; status, next, total: INTEGER; pieces, done: BOOLEAN;
+BEGIN
+  next := at; total := 0; pieces := FALSE; done := FALSE;
+  status := ReadHead(message, next, h);
+  IF (status = Ok) & (h.major = ByteStrings) & (h.info = Endless) THEN
+    pieces := TRUE; status := ReadHead(message, next, h)
+  END;
+  WHILE (status = Ok) & ~done DO
+    IF pieces & (h.major = Others) & (h.info = Endless) THEN done := TRUE
+    ELSIF (h.major # ByteStrings) OR (h.info = Endless) THEN status := Syntax
+    ELSIF h.count > limit - total THEN status := TooLarge
+    ELSIF h.count > LEN(message) - next THEN status := Truncated
+    ELSE
+      AddRange(g, message, next, h.count); INC(next, h.count); INC(total, h.count);
+      IF pieces THEN status := ReadHead(message, next, h) ELSE done := TRUE END
+    END
+  END;
+  IF status = Ok THEN at := next; value := Gathered(g) END;
+  RETURN status
+END ReadString;
+
+(* The header map at offset at of source. seen and vector span both headers of a message. vector: one of IV and Partial IV
+   was there. A label comes once at most, so the next one is the other, and RFC 9052, 3.1, forbids both in one message. *)
+PROCEDURE ReadHeaders(source: BYTES; VAR at: INTEGER; signed: BOOLEAN; VAR seen: E.Labels; VAR vector: BOOLEAN; VAR h: Headers; VAR errorAt: INTEGER): INTEGER;
+VAR w: E.Walk; label: E.Label; present, critical: SET; other: BOOLEAN;
+BEGIN
+  present := {}; critical := {};
+  E.Start(w, source, at);
+  WHILE E.Next(w, seen, label) DO
+    IF label.small & (label.value >= Algorithm) & (label.value <= KeyId) THEN
+      INCL(present, label.value);
+      IF label.value = Algorithm THEN
+        (* An algorithm with a name in place of a number is none of ours. *)
+        IF E.IsText(w) THEN E.Fail(w, Unsupported) ELSE E.TakeInteger(w, h.algorithm) END
+      ELSIF label.value = ContentType THEN
+        IF E.IsText(w) THEN E.TakeText(w, h.contentType) ELSE
+          E.TakeInteger(w, h.contentFormat);
+          IF (w.status = Ok) & (h.contentFormat < 0) THEN E.Fail(w, Syntax) END
+        END
+      ELSIF label.value = KeyId THEN E.TakeBytes(w, h.keyId)
+      ELSIF ~signed THEN E.Fail(w, Syntax)   (* crit belongs in the protected header *)
+      ELSE
+        E.TakeLabels(w, critical, other);
+        IF (w.status = Ok) & (other OR (critical - {Algorithm .. KeyId} # {})) THEN E.Fail(w, Unsupported) END
+      END
+    ELSIF label.small & ((label.value = IV) OR (label.value = PartialIV)) THEN
+      IF vector THEN E.Fail(w, Syntax) END;
+      vector := TRUE
+    END
+  END;
+  IF (w.status = Ok) & (critical - present # {}) THEN w.status := Syntax; w.errorAt := 0 END;
+  IF w.status = Ok THEN INC(at, E.Size(w)) ELSE errorAt := w.errorAt END;
+  RETURN w.status
+END ReadHeaders;
+
+PROCEDURE Clear(VAR h: Headers);
+VAR none: Headers;
+BEGIN h := none; h.contentFormat := -1 END Clear;
+
+(* Read a whole message. m is meaningful only after Ok. errorAt is the offset of the item that is
+   wrong, or -1. *)
+PROCEDURE Parse*(message: BYTES; VAR m: Parts; VAR errorAt: INTEGER): INTEGER;
+VAR h: Head; seen: E.Labels; status, at, start, inner, wrong: INTEGER; endless, vector: BOOLEAN;
+BEGIN
+  at := 0; start := 0; wrong := 0; vector := FALSE; m.kind := Untagged; m.detached := FALSE; Clear(m.signed); Clear(m.loose);
+  status := ReadHead(message, at, h);
+  IF (status = Ok) & (h.major = Tags) THEN
+    IF h.info = Endless THEN status := Syntax
+    ELSIF (h.count # Mac0) & (h.count # Sign1) THEN status := Unsupported
+    ELSE m.kind := h.count; start := at; status := ReadHead(message, at, h) END
+  END;
+  IF status = Ok THEN
+    endless := h.info = Endless;
+    IF h.major # Arrays THEN status := Syntax
+    ELSIF ~endless & (h.count # 4) THEN
+      (* Three are COSE_Encrypt0 and five COSE_Mac. *)
+      IF (m.kind = Untagged) & ((h.count = 3) OR (h.count = 5)) THEN status := Unsupported ELSE status := Syntax END
+    END
+  END;
+  IF status = Ok THEN start := at; status := ReadString(message, at, E.MaxHeader, m.protected) END;
+  IF (status = Ok) & (LEN(m.protected) > 0) THEN
+    inner := 0; status := ReadHeaders(m.protected, inner, TRUE, seen, vector, m.signed, wrong);
+    (* The message goes on, so what ends early in here is not cut but wrong. *)
+    IF status = Truncated THEN status := Syntax
+    ELSIF (status = Ok) & (inner < LEN(m.protected)) THEN status := Syntax END;
+    wrong := 0
+  END;
+  IF status = Ok THEN start := at; status := ReadHeaders(message, at, FALSE, seen, vector, m.loose, wrong) END;
+  IF status = Ok THEN
+    start := at; wrong := 0;
+    IF (at < LEN(message)) & (message[at] = 0F6H) THEN m.detached := TRUE; INC(at)
+    ELSE status := ReadString(message, at, Largest, m.payload) END
+  END;
+  IF status = Ok THEN
+    start := at;
+    IF (at < LEN(message)) & (message[at] DIV 32 = Arrays) & (m.kind = Untagged) THEN
+      status := Unsupported   (* a list of signers or recipients: COSE_Sign or COSE_Encrypt *)
+    ELSE status := ReadString(message, at, Largest, m.signature) END
+  END;
+  IF (status = Ok) & endless THEN
+    start := at; status := ReadHead(message, at, h);
+    IF (status = Ok) & ((h.major # Others) OR (h.info # Endless)) THEN status := Syntax END
+  END;
+  IF (status = Ok) & (at < LEN(message)) THEN start := at; status := Syntax END;
+  IF status = Ok THEN errorAt := -1 ELSE errorAt := start + wrong END;
+  RETURN status
+END Parse;
+
+(* Everything but the arithmetic: message is of this kind and for this algorithm, and its payload is
+   where the caller expects it. *)
+PROCEDURE Examine*(message: BYTES; kind, algorithm: INTEGER; detached: BOOLEAN; VAR m: Parts): INTEGER;
+VAR status, at: INTEGER;
+BEGIN
+  status := Parse(message, m, at);
+  IF status = Ok THEN
+    IF (m.kind # Untagged) & (m.kind # kind) THEN status := Unsupported
+    ELSIF m.signed.algorithm # algorithm THEN status := WrongAlgorithm
+    ELSIF m.detached & ~detached THEN status := Detached
+    ELSIF detached & ~m.detached THEN status := Attached END
+  END;
+  RETURN status
+END Examine;
+
+(* Hand over a message whose signature was right. The unprotected header stays behind. *)
+PROCEDURE Release*(m: Parts; VAR opened: Opened);
+BEGIN
+  opened.payload := m.payload; opened.protected := m.protected; opened.keyId := m.signed.keyId;
+  opened.contentType := m.signed.contentType; opened.contentFormat := m.signed.contentFormat
+END Release;
+
+(* The protected header that this library writes, in deterministic order. *)
+PROCEDURE Protect*(algorithm: INTEGER; contentType: STRING; keyId: BYTES): BYTES;
+VAR g: Gather; count: INTEGER;
+BEGIN
+  count := 1;
+  IF contentType # "" THEN INC(count) END;
+  IF LEN(keyId) > 0 THEN INC(count) END;
+  AddHead(g, C.Map, count);
+  AddInteger(g, Algorithm); AddInteger(g, algorithm);
+  IF contentType # "" THEN AddInteger(g, ContentType); AddString(g, C.String, Strings.Encode(contentType)) END;
+  IF LEN(keyId) > 0 THEN AddInteger(g, KeyId); AddString(g, C.ByteString, keyId) END;
+  RETURN Gathered(g)
+END Protect;
+
+(* What is signed: Sig_structure or MAC_structure of RFC 9052, 4.4 and 6.3. *)
+PROCEDURE ToBeSigned*(kind: INTEGER; protected, associated, payload: BYTES): BYTES;
+VAR g: Gather; context: STRING;
+BEGIN
+  IF kind = Mac0 THEN context := "MAC0" ELSE context := "Signature1" END;
+  AddHead(g, C.Array, 4);
+  AddString(g, C.String, Strings.Encode(context));
+  AddString(g, C.ByteString, protected);
+  AddString(g, C.ByteString, associated);
+  AddString(g, C.ByteString, payload);
+  RETURN Gathered(g)
+END ToBeSigned;
+
+PROCEDURE Write*(kind: INTEGER; protected, payload: BYTES; detached: BOOLEAN; signature: BYTES): BYTES;
+VAR g: Gather;
+BEGIN
+  IF kind # Untagged THEN AddHead(g, C.Tagged, kind) END;
+  AddHead(g, C.Array, 4);
+  AddString(g, C.ByteString, protected);
+  AddHead(g, C.Map, 0);
+  IF detached THEN ASSERT(C.WriteNull(g.block, g.used) = C.Ok) ELSE AddString(g, C.ByteString, payload) END;
+  AddString(g, C.ByteString, signature);
+  RETURN Gathered(g)
+END Write;
+END COSE.Internal.Message.

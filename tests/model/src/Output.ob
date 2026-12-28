@@ -1,0 +1,183 @@
+MODULE Output;
+(* The files that the generator writes: the data of a package of cases, the client that reads
+   them, and the signatures for OpenSSL to judge. *)
+IMPORT Parts, T := Tree, M := Model, Curves, Text, Bytes, Managed := Bytes.Managed, F := IO.Files, IO;
+
+CONST Room = 200000; Full = 90000; None* = -1;
+
+VAR
+  folder, package: STRING;
+  room: ARRAY Room OF BYTE; used, size: INTEGER;       (* the file being filled; size as if its lines stood alone *)
+  files, cases: INTEGER; keys: STRING;                 (* of this package *)
+  list: BYTES; judged*: INTEGER;
+
+PROCEDURE Write(name: STRING; data: BYTES);
+VAR report: F.Report;
+BEGIN ASSERT(F.Replace(folder + "/" + name, data, report) = IO.Ok)
+END Write;
+
+PROCEDURE Add(data: BYTES);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(data) - 1 DO room[used] := data[i]; INC(used) END
+END Add;
+
+PROCEDURE Hex(data: BYTES): BYTES;
+VAR text: ARRAY 40000 OF BYTE; i: INTEGER; part: BYTES;
+
+  PROCEDURE Digit(x: INTEGER): INTEGER;
+  RETURN x + 48 + 39 * (x DIV 10)
+  END Digit;
+BEGIN
+  FOR i := 0 TO LEN(data) - 1 DO text[2 * i] := Digit(data[i] DIV 16); text[2 * i + 1] := Digit(data[i] MOD 16) END;
+  ASSERT(Managed.Freeze(text, 2 * LEN(data), part) = Managed.Ok)
+RETURN part
+END Hex;
+
+PROCEDURE HexText(data: BYTES): STRING;
+VAR s: STRING; wrong: INTEGER;
+BEGIN ASSERT(Text.Decode(Hex(data), s, wrong) = 0)
+RETURN s
+END HexText;
+
+(* ---- Data ---- *)
+
+PROCEDURE Close;
+VAR name: STRING; data: BYTES;
+BEGIN
+  name := "Data" + Text.FromInt(files); Add(Text.Encode("  \"\"\"::bytes;\nEND " + name + ".\n"));
+  ASSERT(Managed.Freeze(room, used, data) = Managed.Ok); Write(package + "/src/" + name + ".ob", data); INC(files)
+END Close;
+
+PROCEDURE Open;
+BEGIN
+  used := 0; size := 0;
+  Add(Text.Encode("MODULE Data" + Text.FromInt(files) + ";\n\n(* Written by tests/model. Do not edit. *)\nCONST\n"));
+  IF files = 0 THEN Add(Text.Encode(keys)) END;
+  Add(Text.Encode("  Cases* = \"\"\"\n"))
+END Open;
+
+(* Go on with this package. A key goes into its first file, as a constant. *)
+PROCEDURE Begin*(name: STRING);
+BEGIN package := name; files := 0; cases := 0; keys := ""
+END Begin;
+
+PROCEDURE Constant*(name: STRING; data: BYTES);
+BEGIN keys := keys + "  " + name + "* = \"" + HexText(data) + "\"::bytes;\n"
+END Constant;
+
+PROCEDURE Start*;
+BEGIN Open
+END Start;
+
+PROCEDURE Line*(line: BYTES);
+BEGIN Add(BYTES("  "::bytes)); Add(line); Add(Parts.One(10)); INC(size, LEN(line) + 1)
+END Line;
+
+(* A new case of this kind: a letter. *)
+PROCEDURE Case*(kind: STRING);
+BEGIN
+  IF size > Full THEN Close; Open END;
+  INC(cases); Line(Text.Encode(kind))
+END Case;
+
+PROCEDURE Field*(VAR line: BYTES; data: BYTES);
+BEGIN
+  IF LEN(line) > 0 THEN line := line + Parts.One(32) END;
+  IF LEN(data) = 0 THEN line := line + Parts.One(ORD("-")) ELSE line := line + Hex(data) END
+END Field;
+
+PROCEDURE Number*(VAR line: BYTES; value: INTEGER);
+BEGIN
+  IF LEN(line) > 0 THEN line := line + Parts.One(32) END;
+  line := line + Text.Encode(Text.FromInt(value))
+END Number;
+
+PROCEDURE Starts(line, what: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  WHILE (i < LEN(what)) & (i < LEN(line)) & (line[i] = what[i]) DO INC(i) END
+RETURN i = LEN(what)
+END Starts;
+
+(* End the package. Its client is that of tests/cases, with these data. *)
+PROCEDURE End*(client: BYTES);
+VAR text, line, names, runs, out: STRING; i, wrong: INTEGER; report: F.Report;
+BEGIN
+  Close; ASSERT(Text.Decode(client, text, wrong) = 0);
+  FOR i := 0 TO files - 1 DO
+    IF i > 0 THEN names := names + ", "; runs := runs + " " END;
+    names := names + "Data" + Text.FromInt(i); runs := runs + "Run(Data" + Text.FromInt(i) + ".Cases);"
+  END;
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF text[i] # "\n" THEN line := line + STR(text[i])
+    ELSE
+      IF Starts(line, "  Data0") THEN line := "  " + names + ";"
+      ELSIF Starts(line, "  Run(Data0") THEN line := "  " + runs
+      ELSIF Starts(line, "  Cases = ") THEN line := "  Cases = " + Text.FromInt(cases) + ";         (* as the generator counted *)" END;
+      out := out + line + "\n"; line := ""
+    END
+  END;
+  Write(package + "/src/Main.ob", Text.Encode(out))
+END End;
+
+(* ---- For OpenSSL ---- *)
+
+PROCEDURE Der(tag: INTEGER; content: BYTES): BYTES;
+VAR head: BYTES;
+BEGIN
+  head := Parts.One(tag); IF LEN(content) >= 128 THEN head := head + Parts.One(129) END
+RETURN head + Parts.One(LEN(content)) + content
+END Der;
+
+PROCEDURE DerNumber(data: BYTES): BYTES;
+VAR i: INTEGER; short: BYTES;
+BEGIN
+  WHILE (i < LEN(data) - 1) & (data[i] = 0) DO INC(i) END;
+  short := Parts.From(data, i); IF short[0] > 127 THEN short := Parts.One(0) + short END
+RETURN Der(2, short)
+END DerNumber;
+
+(* The key as OpenSSL reads it, in the file key.N. *)
+PROCEDURE Key*(index: INTEGER; key: M.Key);
+VAR curve, der: BYTES;
+BEGIN
+  IF key.algorithm # M.HMAC THEN
+    IF key.algorithm = M.EdDSA THEN der := Parts.Hex("302a300506032b6570032100"::bytes) + key.public
+    ELSE
+      IF key.algorithm = M.ES256 THEN curve := Parts.Hex("06082a8648ce3d030107"::bytes) ELSE curve := Parts.Hex("06052b81040022"::bytes) END;
+      der := Der(30H, Der(30H, Parts.Hex("06072a8648ce3d0201"::bytes) + curve) + Der(3, Parts.Hex("0004"::bytes) + key.public))
+    END;
+    Write("judge/key." + Text.FromInt(index), der)
+  END
+END Key;
+
+(* One signature to judge. A line of judge/list is: right or wrong, the algorithm, the number of the
+   case, and the number of the key, or for HMAC the secret and the code. *)
+PROCEDURE Judge*(index: INTEGER; key: M.Key; data, signature: BYTES; right: BOOLEAN);
+VAR line, name: STRING; half: INTEGER; der: BYTES;
+BEGIN
+  name := Text.FromInt(judged); INC(judged); half := LEN(signature) DIV 2; Write("judge/data." + name, data);
+  IF right THEN line := "right" ELSE line := "wrong" END;
+  IF key.algorithm = M.HMAC THEN line := line + " HMAC " + name + " " + HexText(key.secret) + " " + HexText(signature)
+  ELSE
+    der := signature;
+    IF key.algorithm = M.EdDSA THEN line := line + " EdDSA "
+    ELSE
+      IF key.algorithm = M.ES256 THEN line := line + " sha256 " ELSE line := line + " sha384 " END;
+      der := Der(30H, DerNumber(Parts.Of(signature, 0, half)) + DerNumber(Parts.From(signature, half)))
+    END;
+    line := line + name + " " + Text.FromInt(index); Write("judge/signature." + name, der)
+  END;
+  list := list + Text.Encode(line + "\n")
+END Judge;
+
+PROCEDURE Finish*;
+BEGIN Write("judge/list", list)
+END Finish;
+
+(* Into this folder, which holds cases/src, seeded/src and judge. *)
+PROCEDURE Into*(name: STRING);
+BEGIN folder := name
+END Into;
+END Output.

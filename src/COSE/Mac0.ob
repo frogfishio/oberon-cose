@@ -1,0 +1,89 @@
+(** COSE_Mac0 with HMAC 256/256: messages that two sides protect with a secret that both know. **Whoever can check such a message can also
+    make one**, so it proves nothing to a third side. For that take the signatures of COSE.
+
+    The calls, options and statuses are those of COSE, with a key of Crypto.HMAC256. *)
+MODULE COSE.Mac0;
+IMPORT Crypto, Crypto.HMAC256, COSE, M := COSE.Internal.Message;
+
+CONST
+  (** It worked. After a call that verifies: the tag is right. *)
+  Ok* = COSE.Ok;
+  (** Not a well-formed message, a label that comes twice, or both IV and Partial IV. *)
+  Syntax* = COSE.Syntax;
+  (** The message ends early. *)
+  Truncated* = COSE.Truncated;
+  (** Another kind of message, an algorithm given as text, or a critical header that this library does not know and must not ignore. *)
+  Unsupported* = COSE.Unsupported;
+  (** A header is over `MaxHeader` or `MaxLabels` of COSE, or over 32 levels of nesting. *)
+  TooLarge* = COSE.TooLarge;
+  (** The protected header does not name HMAC 256/256. *)
+  WrongAlgorithm* = COSE.WrongAlgorithm;
+  (** The tag is wrong. It never says in what way. *)
+  NotAuthentic* = COSE.NotAuthentic;
+  (** The key was never loaded. *)
+  InvalidKey* = COSE.InvalidKey;
+  (** The payload is not in the message. Give it to `VerifyDetached`. *)
+  Detached* = COSE.Detached;
+  (** `VerifyDetached` was called, and the message has a payload of its own. *)
+  Attached* = COSE.Attached;
+
+(** Pack `payload` and its tag into `message`, with the options of COSE. InvalidKey if the key was never loaded, TooLarge if content type and
+    key identifier need more than `MaxHeader` of COSE. *)
+PROCEDURE SignWith*(key: HMAC256.Key; payload: BYTES; options: COSE.SignOptions; VAR message: BYTES): INTEGER;
+VAR protected: BYTES; tag: HMAC256.Tag; status, kind: INTEGER;
+BEGIN
+  protected := M.Protect(COSE.HMAC256, options.contentType, options.keyId);
+  IF LEN(protected) > COSE.MaxHeader THEN status := TooLarge
+  ELSIF HMAC256.SignBytes(key, M.ToBeSigned(M.Mac0, protected, options.associated, payload), tag) # HMAC256.Ok THEN
+    status := InvalidKey
+  ELSE
+    IF options.untagged THEN kind := M.Untagged ELSE kind := M.Mac0 END;
+    message := M.Write(kind, protected, payload, options.detached, BYTES(tag)); status := Ok
+  END;
+  RETURN status
+END SignWith;
+
+(** Pack `payload` and its tag into `message`. **Everyone can read the payload**: it is protected against changes, not encrypted. It fails only
+    with InvalidKey, for a key that was never loaded. *)
+PROCEDURE Sign*(key: HMAC256.Key; payload: BYTES; VAR message: BYTES): INTEGER;
+VAR plain: COSE.SignOptions;
+BEGIN RETURN SignWith(key, payload, plain, message) END Sign;
+
+PROCEDURE Open(key: HMAC256.Key; message: BYTES; detached: BOOLEAN; payload, associated: BYTES; VAR opened: COSE.Opened): INTEGER;
+VAR m: M.Parts; right, given: HMAC256.Tag; status: INTEGER;
+BEGIN
+  status := M.Examine(message, M.Mac0, COSE.HMAC256, detached, m);
+  IF status = Ok THEN
+    IF detached THEN m.payload := payload END;
+    IF HMAC256.SignBytes(key, M.ToBeSigned(M.Mac0, m.protected, associated, m.payload), right) # HMAC256.Ok THEN
+      status := InvalidKey
+    ELSIF LEN(m.signature) # HMAC256.Size THEN status := NotAuthentic
+    ELSE
+      given := m.signature;
+      IF Crypto.Equal(right, given) THEN M.Release(m, opened) ELSE status := NotAuthentic END
+    END;
+    Crypto.Wipe(right)
+  END;
+  RETURN status
+END Open;
+
+(** Check a message and give all that its tag covers. `associated` is what the sender protected and did not send; give an empty value if
+    there is none. The statuses are those of `VerifyWith` in COSE, and `opened` stays as it was unless the status is Ok. *)
+PROCEDURE VerifyWith*(key: HMAC256.Key; message, associated: BYTES; VAR opened: COSE.Opened): INTEGER;
+VAR none: BYTES;
+BEGIN RETURN Open(key, message, FALSE, none, associated, opened) END VerifyWith;
+
+(** Check a message without its payload, which you give because it came another way. A message that has a payload of its own is Attached.
+    **Take care with the order: message, payload, associated.** *)
+PROCEDURE VerifyDetached*(key: HMAC256.Key; message, payload, associated: BYTES; VAR opened: COSE.Opened): INTEGER;
+BEGIN RETURN Open(key, message, TRUE, payload, associated, opened) END VerifyDetached;
+
+(** Give the payload if its tag is right. Otherwise `payload` stays as it was. The statuses are those of `VerifyWith`. *)
+PROCEDURE Verify*(key: HMAC256.Key; message: BYTES; VAR payload: BYTES): INTEGER;
+VAR none: BYTES; opened: COSE.Opened; status: INTEGER;
+BEGIN
+  status := VerifyWith(key, message, none, opened);
+  IF status = Ok THEN payload := opened.payload END;
+  RETURN status
+END Verify;
+END COSE.Mac0.

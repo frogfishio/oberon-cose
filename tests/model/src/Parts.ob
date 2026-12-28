@@ -1,0 +1,84 @@
+MODULE Parts;
+(* Pieces of BYTES. *)
+IMPORT Bytes, Managed := Bytes.Managed;
+
+VAR room: ARRAY 65536 OF BYTE;
+
+(* The bytes from start, at most count of them. *)
+PROCEDURE Of*(data: BYTES; start, count: INTEGER): BYTES;
+VAR part: Bytes.Range; value: BYTES;
+BEGIN
+  part.start := start; part.count := count;
+  IF part.start > LEN(data) THEN part.start := LEN(data) END;
+  IF part.count > LEN(data) - part.start THEN part.count := LEN(data) - part.start END;
+  ASSERT(Managed.CopyFrom(data, part, room, 0));
+  ASSERT(Managed.Freeze(room, part.count, value) = Managed.Ok)
+RETURN value
+END Of;
+
+PROCEDURE From*(data: BYTES; start: INTEGER): BYTES;
+RETURN Of(data, start, LEN(data))
+END From;
+
+PROCEDURE One*(value: INTEGER): BYTES;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := value
+RETURN BYTES(one)
+END One;
+
+PROCEDURE Repeat*(data: BYTES; count: INTEGER): BYTES;
+VAR value: BYTES; i: INTEGER;
+BEGIN
+  FOR i := 1 TO count DO value := value + data END
+RETURN value
+END Repeat;
+
+PROCEDURE Zeros*(count: INTEGER): BYTES;
+RETURN Repeat(One(0), count)
+END Zeros;
+
+(* The bytes from first, each one more than the last, MOD 256. *)
+PROCEDURE Count*(first, count: INTEGER): BYTES;
+VAR value: BYTES; i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO value := value + One((first + i) MOD 256) END
+RETURN value
+END Count;
+
+PROCEDURE Reversed*(data: BYTES): BYTES;
+VAR value: BYTES; i: INTEGER;
+BEGIN
+  FOR i := LEN(data) - 1 TO 0 BY -1 DO value := value + One(data[i]) END
+RETURN value
+END Reversed;
+
+(* The same bytes, but with those of mask added, without carry, to the byte at. *)
+PROCEDURE Changed*(data: BYTES; at, mask: INTEGER): BYTES;
+RETURN Of(data, 0, at) + One(ORD(BITS(data[at]) / BITS(mask))) + From(data, at + 1)
+END Changed;
+
+(* Hexadecimal digits, with blanks and new lines between the pairs. *)
+PROCEDURE Hex*(text: ARRAY OF BYTE): BYTES;
+VAR value: BYTES; i: INTEGER;
+
+  PROCEDURE Digit(c: INTEGER): INTEGER;
+  VAR x: INTEGER;
+  BEGIN
+    x := c - 48; IF x > 9 THEN x := c - 87 END; ASSERT((x >= 0) & (x < 16))
+  RETURN x
+  END Digit;
+BEGIN
+  WHILE i < LEN(text) DO
+    IF text[i] <= 32 THEN INC(i) ELSE value := value + One(16 * Digit(text[i]) + Digit(text[i + 1])); INC(i, 2) END
+  END
+RETURN value
+END Hex;
+
+(* The order of Python's bytes: as text, and a beginning comes first. *)
+PROCEDURE Less*(a, b: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  WHILE (i < LEN(a)) & (i < LEN(b)) & (a[i] = b[i]) DO INC(i) END
+RETURN (i < LEN(b)) & ((i = LEN(a)) OR (a[i] < b[i]))
+END Less;
+END Parts.

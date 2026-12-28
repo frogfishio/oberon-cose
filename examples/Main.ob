@@ -1,0 +1,25 @@
+MODULE Main;
+(* Sign a message, send it, and let someone who has only the public key read it. *)
+IMPORT COSE, Crypto.Ed25519, IO, IO.Console, Text, Text.UTF8;
+
+PROCEDURE main(): INTEGER;
+VAR key: Ed25519.PrivateKey; public: Ed25519.PublicKey;
+    message, payload: BYTES; text: STRING; status, at: INTEGER;
+BEGIN
+  ASSERT(Ed25519.Generate(key) = Ed25519.Ok);
+  ASSERT(Ed25519.PublicOf(key, public) = Ed25519.Ok);
+
+  (* The sender. *)
+  status := COSE.Sign(key, Text.Encode("Pay Ada 5 coins"), message);
+  Ed25519.Wipe(key);
+
+  (* The receiver. payload is set only when the signature is right. *)
+  IF status = COSE.Ok THEN status := COSE.Verify(public, message, payload) END;
+  ASSERT(Console.PrintLine(COSE.Describe(status)) = IO.Ok);
+  IF status = COSE.Ok THEN
+    ASSERT(Text.Decode(payload, text, at) = UTF8.Ok);
+    ASSERT(Console.PrintLine(text) = IO.Ok)
+  END;
+  RETURN status
+END main;
+END Main.

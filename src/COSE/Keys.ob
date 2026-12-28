@@ -1,0 +1,183 @@
+(** Public keys that check signatures: taken from Crypto, or read from and written as COSE_Key of RFC 9052. Ed25519, P-256 and P-384.
+
+    A PublicKey is used with one algorithm only, the one of its curve. This module does not say whom a key belongs to: whoever sends you a key can
+    send any. It takes no private keys. *)
+MODULE COSE.Keys;
+IMPORT Crypto.Ed25519, Crypto.ECDSA, C := CBOR, E := COSE.Internal.Entries, M := COSE.Internal.Message;
+
+CONST
+  (** It worked. After a call that verifies: the signature is right. *)
+  Ok* = M.Ok;
+  (** Not a well-formed key, or a label that comes twice. *)
+  Syntax* = M.Syntax;
+  (** The key ends early. *)
+  Truncated* = M.Truncated;
+  (** Another type or curve, a compressed point, a key that is not for verifying, or one that holds its private part. *)
+  Unsupported* = M.Unsupported;
+  (** The key is over 16,384 bytes, 128 labels or 32 levels of nesting. *)
+  TooLarge* = M.TooLarge;
+  (** The key names an algorithm that is not the one of its curve. *)
+  WrongAlgorithm* = M.WrongAlgorithm;
+  (** The signature is wrong. It never says in what way. *)
+  NotAuthentic* = M.NotAuthentic;
+  (** The key was never set, or is malformed or unsafe. *)
+  InvalidKey* = M.InvalidKey;
+
+  (** The number of the algorithm EdDSA in COSE, here always Ed25519. *)
+  EdDSA* = -8;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The number of ECDSA with SHA-256, here always on P-256. *)
+  ES256* = -7;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The number of ECDSA with SHA-384, here always on P-384. *)
+  ES384* = -35;   (* LIMITS.md#fixed-by-the-standard *)
+  (** The number of HMAC 256/256, which COSE.Mac0 uses. No PublicKey has it. *)
+  HMAC256* = 5;   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* COSE_Key. *)
+  KeyType = 1; KeyId = 2; Algorithm = 3; Operations = 4;
+  Curve = -1; X = -2; Y = -3; Private = -4;
+  OKP = 1; EC2 = 2; MayVerify = 2;
+  P256 = 1; P384 = 2; Edwards = 6;
+
+  MaxId = 16128;   (* E.MaxHeader less 256 for the rest of a key that Write makes. LIMITS.md#identifier-of-a-key *)
+
+TYPE
+  (** One key and the only algorithm it is used with. `id` is the key identifier, empty when there is none. Set it freely; no check looks
+      at it. A new variable holds no key, and every call gives InvalidKey for it. *)
+  PublicKey* = RECORD
+    id*: BYTES;         (* the key identifier, empty when there is none. Set it freely. *)
+    algorithm: INTEGER;
+    edwards: Ed25519.PublicKey;
+    prime: ECDSA.PublicKey
+  END;
+
+(** EdDSA, ES256 or ES384, or 0 for a key that was never set. *)
+PROCEDURE AlgorithmOf*(key: PublicKey): INTEGER;
+BEGIN RETURN key.algorithm END AlgorithmOf;
+
+(** Make a key from one of Crypto.Ed25519. Its `id` is empty. A key that was never set is found later: `Write` and `Verify` give InvalidKey. *)
+PROCEDURE FromEd25519*(public: Ed25519.PublicKey; VAR key: PublicKey);
+VAR new: PublicKey;
+BEGIN new.edwards := public; new.algorithm := EdDSA; key := new END FromEd25519;
+
+(** Make a key from one of Crypto.ECDSA, on P-256 or P-384. Its `id` is empty. A key that was never set gives one that was never set. *)
+PROCEDURE FromECDSA*(public: ECDSA.PublicKey; VAR key: PublicKey);
+VAR new: PublicKey; curve: INTEGER;
+BEGIN
+  new.prime := public; curve := ECDSA.CurveOf(public);
+  IF curve = ECDSA.P256 THEN new.algorithm := ES256 ELSIF curve = ECDSA.P384 THEN new.algorithm := ES384 END;
+  key := new
+END FromECDSA;
+
+(** Check a bare signature, without a COSE message: 64 bytes of Ed25519, or r and s side by side for ECDSA, 64 bytes on P-256 and 96 on
+    P-384. NotAuthentic if it is wrong or has another length, InvalidKey if the key was never set or is unsafe. *)
+PROCEDURE Verify*(key: PublicKey; data, signature: BYTES): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF key.algorithm = 0 THEN status := InvalidKey
+  ELSIF key.algorithm = EdDSA THEN
+    status := Ed25519.VerifyBytes(key.edwards, data, signature);
+    IF status = Ed25519.Ok THEN status := Ok
+    ELSIF status = Ed25519.InvalidKey THEN status := InvalidKey
+    ELSE status := NotAuthentic END
+  ELSIF ECDSA.VerifyBytes(key.prime, data, signature, ECDSA.Fixed) = ECDSA.Ok THEN status := Ok
+  ELSE status := NotAuthentic END;
+  RETURN status
+END Verify;
+
+PROCEDURE Import(kind, curve: INTEGER; x, y: BYTES; VAR key: PublicKey): INTEGER;
+VAR edwards: Ed25519.PublicKey; prime: ECDSA.PublicKey; form: ARRAY 1 OF BYTE; size, status: INTEGER;
+BEGIN
+  status := InvalidKey;
+  IF kind = OKP THEN
+    IF Ed25519.ImportPublic(x, edwards) = Ed25519.Ok THEN FromEd25519(edwards, key); status := Ok END
+  ELSE
+    IF curve = P256 THEN size := 32 ELSE size := 48 END;
+    form[0] := 4;
+    IF (LEN(x) = size) & (LEN(y) = size) & (ECDSA.ImportPublic(BYTES(form) + (x + y), prime) = ECDSA.Ok) THEN
+      FromECDSA(prime, key); status := Ok
+    END
+  END;
+  RETURN status
+END Import;
+
+(** Read a COSE_Key. Entries that this library does not know are skipped.
+    Unsupported: another type or curve, a compressed point, a key whose operations do not include verifying, or one that
+    holds its private part, which does not belong here. WrongAlgorithm: it names an algorithm that is not the one of its curve. InvalidKey: a
+    point that is malformed or unsafe. Otherwise Syntax, Truncated or TooLarge. `key` stays as it was unless the status is Ok.
+    **Ok does not say whose key it is.** A key that came with a message proves nothing about the sender of the message. *)
+PROCEDURE Read*(data: BYTES; VAR key: PublicKey): INTEGER;
+VAR w: E.Walk; seen: E.Labels; label: E.Label; id, x, y: BYTES; operations, had: SET; new: PublicKey;
+    kind, algorithm, curve, status: INTEGER; other, foreign, compressed: BOOLEAN;
+BEGIN
+  (* had: which of the entries -4 .. 4 are there, moved up by 4. *)
+  had := {}; foreign := FALSE; compressed := FALSE;
+  E.Start(w, data, 0);
+  WHILE E.Next(w, seen, label) DO
+    IF label.small & (label.value >= Private) & (label.value <= Operations) THEN
+      INCL(had, label.value + 4);
+      IF label.value = KeyType THEN
+        IF E.IsText(w) THEN foreign := TRUE ELSE E.TakeInteger(w, kind) END
+      ELSIF label.value = KeyId THEN E.TakeBytes(w, id)
+      ELSIF label.value = Algorithm THEN
+        IF ~E.IsText(w) THEN E.TakeInteger(w, algorithm) END
+      ELSIF label.value = Operations THEN E.TakeLabels(w, operations, other)
+      (* What the negative labels mean depends on the type of the key, which may come later. *)
+      ELSIF label.value = Curve THEN
+        IF E.IsInteger(w) THEN E.TakeInteger(w, curve) END
+      ELSIF label.value = X THEN
+        IF E.IsBytes(w) THEN E.TakeBytes(w, x) END
+      ELSIF label.value = Y THEN
+        IF E.IsBytes(w) THEN E.TakeBytes(w, y) ELSE compressed := E.IsBoolean(w) END
+      END
+    END
+  END;
+  status := w.status;
+  IF (status = Ok) & (E.Size(w) < LEN(data)) OR (status = Ok) & ~(KeyType + 4 IN had) THEN status := Syntax END;
+  IF status = Ok THEN
+    IF foreign OR (kind # OKP) & (kind # EC2) OR (Private + 4 IN had) OR compressed
+       OR (kind = OKP) & (curve # Edwards) OR (kind = EC2) & (curve # P256) & (curve # P384)
+       OR (Operations + 4 IN had) & ~(MayVerify IN operations) THEN status := Unsupported
+    ELSE
+      status := Import(kind, curve, x, y, new);
+      IF (status = Ok) & (Algorithm + 4 IN had) & (algorithm # new.algorithm) THEN status := WrongAlgorithm END
+    END
+  END;
+  IF status = Ok THEN new.id := id; key := new END;
+  RETURN status
+END Read;
+
+(** Write a COSE_Key with its algorithm and, when there is one, its identifier. InvalidKey for a key that was never set, TooLarge for an
+    identifier of more than 16,128 bytes. `data` stays as it was unless the status is Ok. *)
+PROCEDURE Write*(key: PublicKey; VAR data: BYTES): INTEGER;
+VAR g: M.Gather; point: BYTES; kind, curve, count, status: INTEGER;
+
+  PROCEDURE AddCoordinate(label, start, size: INTEGER);
+  BEGIN M.AddInteger(g, label); M.AddHead(g, C.ByteString, size); M.AddRange(g, point, start, size) END AddCoordinate;
+
+BEGIN
+  status := InvalidKey; kind := EC2; count := 5;
+  IF key.algorithm = EdDSA THEN
+    kind := OKP; curve := Edwards; count := 4;
+    IF Ed25519.ExportPublic(key.edwards, point) = Ed25519.Ok THEN status := Ok END
+  ELSIF key.algorithm # 0 THEN
+    IF key.algorithm = ES256 THEN curve := P256 ELSE curve := P384 END;
+    IF ECDSA.ExportPublic(key.prime, point) = ECDSA.Ok THEN status := Ok END
+  END;
+  IF (status = Ok) & (LEN(key.id) > MaxId) THEN status := TooLarge END;
+  IF status = Ok THEN
+    IF LEN(key.id) > 0 THEN INC(count) END;
+    M.AddHead(g, C.Map, count);
+    M.AddInteger(g, KeyType); M.AddInteger(g, kind);
+    IF LEN(key.id) > 0 THEN M.AddInteger(g, KeyId); M.AddString(g, C.ByteString, key.id) END;
+    M.AddInteger(g, Algorithm); M.AddInteger(g, key.algorithm);
+    M.AddInteger(g, Curve); M.AddInteger(g, curve);
+    IF kind = OKP THEN AddCoordinate(X, 0, LEN(point))
+    ELSE
+      AddCoordinate(X, 1, LEN(point) DIV 2);
+      AddCoordinate(Y, 1 + LEN(point) DIV 2, LEN(point) DIV 2)
+    END;
+    data := M.Gathered(g)
+  END;
+  RETURN status
+END Write;
+END COSE.Keys.

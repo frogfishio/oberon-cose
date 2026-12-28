@@ -1,0 +1,66 @@
+MODULE Main;
+(* A receiver with several public keys. The message says which one it was signed with. *)
+IMPORT COSE, COSE.Keys, Crypto.Ed25519, IO, IO.Console, Text;
+
+(* The public keys that the receiver trusts. They came another way than the messages, from people it knows. *)
+VAR known: ARRAY 3 OF Keys.PublicKey;
+
+(* Make a key pair, and give the public key to the receiver as a COSE_Key. *)
+PROCEDURE NewSender(name: STRING; at: INTEGER; VAR key: Ed25519.PrivateKey);
+VAR public: Ed25519.PublicKey; shared: Keys.PublicKey; sent: BYTES;
+BEGIN
+  ASSERT(Ed25519.Generate(key) = Ed25519.Ok);
+  ASSERT(Ed25519.PublicOf(key, public) = Ed25519.Ok);
+  Keys.FromEd25519(public, shared); shared.id := Text.Encode(name);
+  ASSERT(Keys.Write(shared, sent) = Keys.Ok);
+  ASSERT(Keys.Read(sent, known[at]) = Keys.Ok)
+END NewSender;
+
+(* Identifiers need not be unique: here bob has an old and a new key with the same one, and anyone can choose the name of
+   somebody else. So each key with this identifier is tried until one fits. Whoever stops at the first refuses good messages.
+   from: the place in known of the key that fitted. That key says who sent the message, the identifier does not.
+   InvalidKey: no key has this identifier. *)
+PROCEDURE Receive(message, associated: BYTES; VAR opened: COSE.Opened; VAR from: INTEGER): INTEGER;
+VAR seen: COSE.UnverifiedHeaders; i, status: INTEGER;
+BEGIN
+  status := COSE.PeekUnverified(message, seen);
+  IF status = COSE.Ok THEN
+    i := 0; status := COSE.InvalidKey;
+    WHILE (status # COSE.Ok) & (i < LEN(known)) DO
+      IF known[i].id = seen.keyId THEN status := COSE.VerifyWith(known[i], message, associated, opened) END;
+      IF status = COSE.Ok THEN from := i END;
+      INC(i)
+    END
+  END;
+  RETURN status
+END Receive;
+
+PROCEDURE main(): INTEGER;
+VAR ada, old, bob: Ed25519.PrivateKey; options: COSE.SignOptions; message: BYTES; opened: COSE.Opened; status, from: INTEGER;
+BEGIN
+  NewSender("ada", 0, ada); NewSender("bob", 1, old); NewSender("bob", 2, bob);
+
+  options.keyId := Text.Encode("bob");
+  options.contentType := "application/json";
+  options.associated := Text.Encode("order 17");    (* both sides know it, and it is not sent *)
+  ASSERT(COSE.SignWith(bob, Text.Encode("{\"coins\": 5}"), options, message) = COSE.Ok);
+
+  status := Receive(message, Text.Encode("order 17"), opened, from);
+  ASSERT(Console.PrintLine(COSE.Describe(status)) = IO.Ok);
+  IF status = COSE.Ok THEN ASSERT((from = 2) & (Console.PrintLine(opened.contentType) = IO.Ok)) END;
+
+  (* The old key of bob is still good. *)
+  ASSERT(COSE.SignWith(old, Text.Encode("{\"coins\": 7}"), options, message) = COSE.Ok);
+  ASSERT((Receive(message, Text.Encode("order 17"), opened, from) = COSE.Ok) & (from = 1));
+
+  (* The same message for another order, and one that ada signed in the name of bob. *)
+  ASSERT(Receive(message, Text.Encode("order 18"), opened, from) = COSE.NotAuthentic);
+  ASSERT(COSE.SignWith(ada, Text.Encode("{\"coins\": 9}"), options, message) = COSE.Ok);
+  ASSERT(Receive(message, Text.Encode("order 17"), opened, from) = COSE.NotAuthentic);
+  options.keyId := Text.Encode("eve");
+  ASSERT(COSE.SignWith(ada, Text.Encode("{\"coins\": 9}"), options, message) = COSE.Ok);
+  ASSERT(Receive(message, Text.Encode("order 17"), opened, from) = COSE.InvalidKey);
+  Ed25519.Wipe(ada); Ed25519.Wipe(old); Ed25519.Wipe(bob);
+  RETURN status
+END main;
+END Main.

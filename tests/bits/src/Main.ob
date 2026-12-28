@@ -1,0 +1,34 @@
+MODULE Main;
+
+(* No cut and no change of one bit of a signed message is accepted. In a client of its own, because each
+   of the 900 signatures takes milliseconds. *)
+IMPORT Managed := Bytes.Managed, Crypto.Ed25519, COSE;
+
+PROCEDURE main(): INTEGER;
+VAR key: Ed25519.PrivateKey; public: Ed25519.PublicKey; message, bad, payload, mark: BYTES;
+    data: ARRAY 256 OF BYTE; at, bit, size, status: INTEGER;
+BEGIN
+  mark := BYTES("before"::bytes); payload := mark;
+  ASSERT(Ed25519.Generate(key) = Ed25519.Ok);
+  ASSERT(Ed25519.PublicOf(key, public) = Ed25519.Ok);
+  ASSERT(COSE.Sign(key, BYTES("hello"::bytes), message) = COSE.Ok);
+  size := LEN(message); data := message;
+  FOR at := 0 TO size - 1 DO
+    ASSERT(Managed.Freeze(data, at, bad) = Managed.Ok);
+    ASSERT(COSE.Verify(public, bad, payload) = COSE.Truncated);
+    FOR bit := 0 TO 7 DO
+      data[at] := ORD(BITS(data[at]) / {bit});
+      ASSERT(Managed.Freeze(data, size, bad) = Managed.Ok);
+      status := COSE.Verify(public, bad, payload);
+      ASSERT(status # COSE.Ok);
+      (* In the text, 8 to 12, and in the signature, from 15 on, only the arithmetic can tell. *)
+      IF (at > 7) & (at < 13) OR (at > 14) THEN ASSERT(status = COSE.NotAuthentic) END;
+      data[at] := message[at]
+    END
+  END;
+  ASSERT(payload = mark);
+  ASSERT(Managed.Freeze(data, size, bad) = Managed.Ok);
+  ASSERT((COSE.Verify(public, bad, payload) = COSE.Ok) & (payload = BYTES("hello"::bytes)));
+  RETURN 0
+END main;
+END Main.

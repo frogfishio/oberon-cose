@@ -1,0 +1,175 @@
+MODULE Main;
+
+(* Runs the cases that tests/model, a second implementation, wrote. The generator fills in
+   the names and numbers of the data, and copies this file to tests/seeded. Every call is
+   also checked to leave its results alone when it fails. *)
+IMPORT Bytes, Managed := Bytes.Managed, Text, Text.UTF8, Crypto.Ed25519, Crypto.ECDSA, Crypto.HMAC256, IO, IO.Console,
+  COSE, COSE.Keys, COSE.Mac0, COSE.Strict,
+  Data0, Data1, Data2;
+
+CONST
+  Cases = 1020;         (* as the generator counted *)
+  MacKey = 3; SecondMacKey = 6;
+
+TYPE Buffer = RECORD data: ARRAY 65536 OF BYTE; at: INTEGER END;
+
+VAR
+  signer: Ed25519.PrivateKey;
+  key: ARRAY 7 OF Keys.PublicKey;
+  mac: ARRAY 7 OF HMAC256.Key;
+  room: Buffer;
+  done: INTEGER;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+BEGIN
+  IF c >= 97 THEN DEC(c, 87) ELSE DEC(c, 48) END;
+  RETURN c
+END Digit;
+
+PROCEDURE SkipBlank(src: ARRAY OF BYTE; VAR at: INTEGER);
+BEGIN
+  WHILE (at < LEN(src)) & ((src[at] = 32) OR (src[at] = 10)) DO INC(at) END
+END SkipBlank;
+
+PROCEDURE Number(src: ARRAY OF BYTE; VAR at: INTEGER): INTEGER;
+VAR value: INTEGER; negative: BOOLEAN;
+BEGIN
+  SkipBlank(src, at); value := 0; negative := src[at] = ORD("-");
+  IF negative THEN INC(at) END;
+  WHILE (at < LEN(src)) & (src[at] >= 48) DO value := 10*value + Digit(src[at]); INC(at) END;
+  IF negative THEN value := -value END;
+  RETURN value
+END Number;
+
+(* Hexadecimal, or - for nothing. *)
+PROCEDURE Data(src: ARRAY OF BYTE; VAR at: INTEGER): BYTES;
+VAR value: BYTES; used: INTEGER;
+BEGIN
+  SkipBlank(src, at); used := 0;
+  IF src[at] = ORD("-") THEN INC(at)
+  ELSE
+    WHILE (at < LEN(src)) & (src[at] >= 48) DO
+      room.data[used] := 16*Digit(src[at]) + Digit(src[at + 1]); INC(used); INC(at, 2)
+    END
+  END;
+  ASSERT(Managed.Freeze(room.data, used, value) = Managed.Ok);
+  RETURN value
+END Data;
+
+PROCEDURE Characters(src: ARRAY OF BYTE; VAR at: INTEGER): STRING;
+VAR value: STRING; wrong: INTEGER;
+BEGIN
+  ASSERT(Text.Decode(Data(src, at), value, wrong) = UTF8.Ok);
+  RETURN value
+END Characters;
+
+(* Say which case it was, counted from 1, before an ASSERT stops the program. *)
+PROCEDURE Expect(what: STRING; got, want: INTEGER);
+BEGIN
+  IF got # want THEN
+    ASSERT(Console.PrintLine("case " + Text.FromInt(done) + ": " + what + " is " + Text.FromInt(got) + ", not " + Text.FromInt(want)) = IO.Ok)
+  END
+END Expect;
+
+PROCEDURE Verify(src: ARRAY OF BYTE; VAR at: INTEGER);
+VAR index, detached, want, wrong, status: INTEGER; message, associated, payload, mark: BYTES; opened: COSE.Opened;
+BEGIN
+  index := Number(src, at); detached := Number(src, at); want := Number(src, at); wrong := Number(src, at);
+  message := Data(src, at); associated := Data(src, at); payload := Data(src, at);
+  mark := BYTES("before"::bytes);
+  opened.payload := mark; opened.contentType := "before"; opened.contentFormat := -7; opened.keyId := mark; opened.protected := mark;
+  IF (index = MacKey) OR (index = SecondMacKey) THEN
+    IF detached = 1 THEN status := Mac0.VerifyDetached(mac[index], message, payload, associated, opened)
+    ELSE status := Mac0.VerifyWith(mac[index], message, associated, opened) END
+  ELSIF detached = 1 THEN status := COSE.VerifyDetached(key[index], message, payload, associated, opened)
+  ELSE status := COSE.VerifyWith(key[index], message, associated, opened) END;
+  IF want >= 0 THEN Expect("status", status, want); ASSERT(status = want) ELSE ASSERT(status # COSE.Ok) END;
+  IF wrong > -2 THEN Expect("offset", COSE.ErrorAt(message), wrong); ASSERT(COSE.ErrorAt(message) = wrong) END;
+  IF status = COSE.Ok THEN
+    ASSERT(opened.payload = Data(src, at));
+    ASSERT(opened.contentType = Characters(src, at));
+    ASSERT(opened.contentFormat = Number(src, at));
+    ASSERT(opened.keyId = Data(src, at));
+    ASSERT(opened.protected = Data(src, at))
+  ELSE
+    ASSERT((opened.payload = mark) & (opened.contentType = "before") & (opened.contentFormat = -7) & (opened.keyId = mark) & (opened.protected = mark))
+  END
+END Verify;
+
+PROCEDURE Sign(src: ARRAY OF BYTE; VAR at: INTEGER);
+VAR index: INTEGER; payload, message: BYTES; options: COSE.SignOptions;
+BEGIN
+  index := Number(src, at); payload := Data(src, at);
+  options.contentType := Characters(src, at); options.keyId := Data(src, at); options.associated := Data(src, at);
+  options.detached := Number(src, at) = 1; options.untagged := Number(src, at) = 1;
+  IF index = MacKey THEN ASSERT(Mac0.SignWith(mac[index], payload, options, message) = COSE.Ok)
+  ELSE ASSERT(COSE.SignWith(signer, payload, options, message) = COSE.Ok) END;
+  ASSERT(message = Data(src, at))
+END Sign;
+
+PROCEDURE ReadKey(src: ARRAY OF BYTE; VAR at: INTEGER);
+VAR want, algorithm, status: INTEGER; id, data, again, mark: BYTES; read: Keys.PublicKey;
+BEGIN
+  want := Number(src, at); algorithm := Number(src, at); id := Data(src, at); data := Data(src, at); again := Data(src, at);
+  mark := BYTES("before"::bytes); read := key[1]; read.id := mark;
+  status := Keys.Read(data, read);
+  Expect("status", status, want); ASSERT(status = want);
+  IF status = COSE.Ok THEN
+    ASSERT((Keys.AlgorithmOf(read) = algorithm) & (read.id = id));
+    ASSERT((Keys.Write(read, data) = COSE.Ok) & (data = again))
+  ELSE ASSERT((Keys.AlgorithmOf(read) = COSE.ES256) & (read.id = mark)) END
+END ReadKey;
+
+PROCEDURE ReadStrict(src: ARRAY OF BYTE; VAR at: INTEGER);
+VAR want: INTEGER; mediaType: STRING; message, associated, payload, mark, again: BYTES; public: Ed25519.PublicKey;
+BEGIN
+  want := Number(src, at); mediaType := Characters(src, at); message := Data(src, at); associated := Data(src, at);
+  mark := BYTES("before"::bytes); payload := mark;
+  ASSERT(Ed25519.PublicOf(signer, public) = Ed25519.Ok);
+  ASSERT(Strict.Verify(public, mediaType, message, associated, payload) = want);
+  IF want = Strict.Ok THEN
+    ASSERT(payload = Data(src, at));
+    ASSERT((Strict.Sign(signer, mediaType, payload, associated, again) = Strict.Ok) & (again = message))
+  ELSE ASSERT((payload = mark) & (LEN(Data(src, at)) = 0)) END
+END ReadStrict;
+
+PROCEDURE Run(src: ARRAY OF BYTE);
+VAR at, kind: INTEGER;
+BEGIN
+  at := 0; SkipBlank(src, at);
+  WHILE at < LEN(src) DO
+    kind := src[at]; INC(at); INC(done);
+    IF kind = ORD("V") THEN Verify(src, at)
+    ELSIF kind = ORD("S") THEN Sign(src, at)
+    ELSIF kind = ORD("K") THEN ReadKey(src, at)
+    ELSE ASSERT(kind = ORD("T")); ReadStrict(src, at) END;
+    SkipBlank(src, at)
+  END
+END Run;
+
+(* The keys of the generator, in its order. *)
+PROCEDURE MakeKeys;
+VAR secret: ARRAY 32 OF BYTE; public: Ed25519.PublicKey; i: INTEGER; other: Ed25519.PrivateKey;
+BEGIN
+  FOR i := 0 TO 31 DO secret[i] := i END;
+  ASSERT(Ed25519.ImportPrivate(secret, signer) = Ed25519.Ok);
+  ASSERT(Ed25519.PublicOf(signer, public) = Ed25519.Ok); Keys.FromEd25519(public, key[0]);
+  FOR i := 0 TO 31 DO secret[i] := i + 1 END;
+  ASSERT(Ed25519.ImportPrivate(secret, other) = Ed25519.Ok);
+  ASSERT(Ed25519.PublicOf(other, public) = Ed25519.Ok); Keys.FromEd25519(public, key[4]);
+  FOR i := 0 TO 31 DO secret[i] := i + 100 END;
+  ASSERT(HMAC256.LoadKey(mac[MacKey], secret) = HMAC256.Ok);
+  i := 0; ASSERT(Keys.Read(Data(Data0.P256, i), key[1]) = Keys.Ok);
+  i := 0; ASSERT(Keys.Read(Data(Data0.P384, i), key[2]) = Keys.Ok);
+  i := 0; ASSERT(Keys.Read(Data(Data0.Example, i), key[5]) = Keys.Ok);
+  i := 0; ASSERT(HMAC256.LoadKeyBytes(mac[SecondMacKey], Data(Data0.Secret, i)) = HMAC256.Ok)
+END MakeKeys;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  MakeKeys;
+  Run(Data0.Cases); Run(Data1.Cases); Run(Data2.Cases);
+  ASSERT(done = Cases);
+  RETURN 0
+END main;
+END Main.

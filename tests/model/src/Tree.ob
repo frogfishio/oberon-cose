@@ -1,0 +1,365 @@
+MODULE Tree;
+(* CBOR as a tree, from RFC 8949. Values are numbers of nodes in one pool, which Reset empties.
+
+   The argument n of a node has all 64 bits of an INTEGER and stands for a number without
+   a sign, so -1 is the largest. The node of major type 1 stands for -1 - n. *)
+IMPORT Parts, Text;
+
+CONST
+  Unsigned* = 0; Negative* = 1; Bytes* = 2; Characters* = 3; List* = 4; Map* = 5; Tag* = 6; Simple* = 7;
+  Raw* = 8;                 (* data is CBOR already *)
+  None* = 0;                (* no node *)
+  Endless* = 31;            (* info of an item without a length *)
+  Shortest* = -1;
+
+  (* What reading a message can say. COSE gives the same numbers. *)
+  Ok* = 0; Syntax* = 1; Truncated* = 2; Unsupported* = 3; TooLarge* = 4;
+
+  MaxDepth = 32; MaxItems = 65536; MaxString = 65536;
+
+TYPE
+  Node* = RECORD
+    kind*, n*, info*: INTEGER;       (* info of a Simple value: the lower five bits of its head *)
+    data*: BYTES;
+    first*, last, next*: INTEGER;    (* the members, and of a Map its keys and values in turn *)
+    start*, stop*: INTEGER           (* where it was read *)
+  END;
+
+  (* Reads the first item of data. No item may need bytes at limit or beyond. *)
+  Reader* = RECORD
+    data*: BYTES; limit*: INTEGER;
+    cut*: BOOLEAN;                   (* the limit is before the end of the data *)
+    items: INTEGER;
+    status*, at*: INTEGER            (* the first thing that is wrong, and its place *)
+  END;
+
+VAR node*: ARRAY 20000 OF Node; used: INTEGER;
+
+PROCEDURE Reset*;
+BEGIN used := 0
+END Reset;
+
+(* ---- Making trees ---- *)
+
+PROCEDURE New*(kind, n: INTEGER; data: BYTES): INTEGER;
+VAR fresh: Node;
+BEGIN INC(used); node[used] := fresh; node[used].kind := kind; node[used].n := n; node[used].data := data
+RETURN used
+END New;
+
+PROCEDURE Number*(value: INTEGER): INTEGER;
+VAR empty: BYTES; made: INTEGER;
+BEGIN
+  IF value >= 0 THEN made := New(Unsigned, value, empty) ELSE made := New(Negative, -1 - value, empty) END
+RETURN made
+END Number;
+
+PROCEDURE String*(data: BYTES): INTEGER;
+RETURN New(Bytes, 0, data)
+END String;
+
+PROCEDURE Words*(text: STRING): INTEGER;
+RETURN New(Characters, 0, Text.Encode(text))
+END Words;
+
+PROCEDURE Ready*(data: BYTES): INTEGER;
+RETURN New(Raw, 0, data)
+END Ready;
+
+PROCEDURE Group*(kind: INTEGER): INTEGER;
+VAR empty: BYTES;
+RETURN New(kind, 0, empty)
+END Group;
+
+(* For a List, a Tag, or the keys and values of a Map. *)
+PROCEDURE Put*(group, member: INTEGER);
+BEGIN
+  IF node[group].first = None THEN node[group].first := member ELSE node[node[group].last].next := member END;
+  node[group].last := member
+END Put;
+
+PROCEDURE Same(a, b: INTEGER): BOOLEAN;
+RETURN (node[a].kind = node[b].kind) & (node[a].n = node[b].n) & (node[a].data = node[b].data)
+END Same;
+
+(* The value for this label, or None. *)
+PROCEDURE Find*(map, label: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN
+  k := node[map].first;
+  WHILE (k # None) & ~Same(k, label) DO k := node[node[k].next].next END;
+  IF k # None THEN k := node[k].next END
+RETURN k
+END Find;
+
+(* Give a label a value. A label that is there already keeps its place. *)
+PROCEDURE Set*(map, label, value: INTEGER);
+VAR old, next: INTEGER;
+BEGIN
+  old := Find(map, label);
+  IF old = None THEN Put(map, label); Put(map, value)
+  ELSE next := node[old].next; node[old] := node[value]; node[old].next := next END
+END Set;
+
+PROCEDURE Delete*(map, label: INTEGER);
+VAR k, before, after: INTEGER;
+BEGIN
+  k := node[map].first;
+  WHILE (k # None) & ~Same(k, label) DO before := node[k].next; k := node[before].next END;
+  IF k # None THEN
+    after := node[node[k].next].next;
+    IF before = None THEN node[map].first := after ELSE node[before].next := after END;
+    IF after = None THEN node[map].last := before END
+  END
+END Delete;
+
+(* ---- Writing ---- *)
+
+(* The head with an argument of width bytes, 0 for none. *)
+PROCEDURE Head*(major, n, width: INTEGER): BYTES;
+VAR data: BYTES; i, info: INTEGER;
+BEGIN
+  IF width = Shortest THEN
+    IF (n >= 0) & (n < 24) THEN width := 0 ELSIF (n >= 0) & (n < 256) THEN width := 1
+    ELSIF (n >= 0) & (n < 65536) THEN width := 2 ELSIF (n >= 0) & (n < 100000000H) THEN width := 4 ELSE width := 8 END
+  END;
+  IF width = 0 THEN info := n ELSIF width = 1 THEN info := 24 ELSIF width = 2 THEN info := 25
+  ELSIF width = 4 THEN info := 26 ELSE info := 27 END;
+  data := Parts.One(32 * major + info);
+  FOR i := width - 1 TO 0 BY -1 DO data := data + Parts.One(ASR(n, 8 * i) MOD 256) END
+RETURN data
+END Head;
+
+PROCEDURE Short*(major, n: INTEGER): BYTES;
+RETURN Head(major, n, Shortest)
+END Short;
+
+PROCEDURE AsBytes*(data: BYTES): BYTES;
+RETURN Short(Bytes, LEN(data)) + data
+END AsBytes;
+
+(* Deterministic CBOR: the shortest heads, and maps in the order of their encoded labels. *)
+PROCEDURE Encode*(v: INTEGER): BYTES;
+VAR data, held: BYTES; key, value: ARRAY 64 OF BYTES; m, i, count: INTEGER;
+BEGIN
+  IF node[v].kind = Raw THEN data := node[v].data
+  ELSIF (node[v].kind = Bytes) OR (node[v].kind = Characters) THEN data := Short(node[v].kind, LEN(node[v].data)) + node[v].data
+  ELSIF node[v].kind = Tag THEN data := Short(Tag, node[v].n) + Encode(node[v].first)
+  ELSIF node[v].kind = List THEN
+    m := node[v].first;
+    WHILE m # None DO data := data + Encode(m); INC(count); m := node[m].next END;
+    data := Short(List, count) + data
+  ELSIF node[v].kind = Map THEN
+    m := node[v].first;
+    WHILE m # None DO
+      held := Encode(m); m := node[m].next; i := count; INC(count);
+      WHILE (i > 0) & Parts.Less(held, key[i - 1]) DO key[i] := key[i - 1]; value[i] := value[i - 1]; DEC(i) END;
+      key[i] := held; value[i] := Encode(m); m := node[m].next
+    END;
+    data := Short(Map, count);
+    FOR i := 0 TO count - 1 DO data := data + key[i] + value[i] END
+  ELSE ASSERT(node[v].kind <= Negative); data := Short(node[v].kind, node[v].n) END
+RETURN data
+END Encode;
+
+(* ---- Reading ---- *)
+
+PROCEDURE Fail*(VAR r: Reader; status, at: INTEGER);
+BEGIN IF r.status = Ok THEN r.status := status; r.at := at END
+END Fail;
+
+(* Are there count bytes at this place? If not, item is what lacks them. *)
+PROCEDURE Need(VAR r: Reader; at, count, item: INTEGER);
+BEGIN
+  IF (count < 0) OR (count > r.limit - at) THEN
+    IF r.cut THEN Fail(r, TooLarge, 0) ELSE Fail(r, Truncated, item) END
+  END
+END Need;
+
+(* A head. at is moved past it. n is 0 when info is Endless. *)
+PROCEDURE ReadHead*(VAR r: Reader; VAR at, major, info, n: INTEGER);
+VAR i, width: INTEGER;
+BEGIN
+  n := 0; Need(r, at, 1, at);
+  IF r.status = Ok THEN
+    major := r.data[at] DIV 32; info := r.data[at] MOD 32;
+    IF (info >= 28) & (info <= 30) THEN Fail(r, Syntax, at)
+    ELSIF info < 24 THEN n := info; INC(at)
+    ELSIF info = Endless THEN INC(at)
+    ELSE
+      width := LSL(1, info - 24); Need(r, at, 1 + width, at);
+      IF r.status = Ok THEN
+        FOR i := at + 1 TO at + width DO n := ORD(BITS(LSL(n, 8)) + BITS(r.data[i])) END;
+        INC(at, 1 + width)
+      END
+    END
+  END
+END ReadHead;
+
+(* UTF-8 by the table of RFC 3629: no long forms, no surrogates, nothing above 10FFFF. *)
+PROCEDURE IsText(data: BYTES): BOOLEAN;
+VAR i, c, more, low, high: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  WHILE ok & (i < LEN(data)) DO
+    c := data[i]; INC(i); low := 80H; high := 0BFH; more := 0;
+    IF c >= 80H THEN
+      IF (c >= 0C2H) & (c <= 0DFH) THEN more := 1
+      ELSIF (c >= 0E0H) & (c <= 0EFH) THEN
+        more := 2; IF c = 0E0H THEN low := 0A0H ELSIF c = 0EDH THEN high := 9FH END
+      ELSIF (c >= 0F0H) & (c <= 0F4H) THEN
+        more := 3; IF c = 0F0H THEN low := 90H ELSIF c = 0F4H THEN high := 8FH END
+      ELSE ok := FALSE END
+    END;
+    WHILE ok & (more > 0) DO
+      ok := (i < LEN(data)) & (data[i] >= low) & (data[i] <= high);
+      INC(i); DEC(more); low := 80H; high := 0BFH
+    END
+  END
+RETURN ok
+END IsText;
+
+(* The item at this place, or anything when the status is no longer Ok. inside is the
+   major type of a string whose pieces are read, or -1. *)
+PROCEDURE Item(VAR r: Reader; at, depth, inside: INTEGER): INTEGER;
+VAR start, major, info, n, made, member, count, left: INTEGER; empty, joined: BYTES; more: BOOLEAN;
+BEGIN
+  start := at; made := None; Need(r, at, 1, at);
+  IF r.status = Ok THEN
+    major := r.data[at] DIV 32; info := r.data[at] MOD 32;
+    IF (info >= 28) & (info <= 30) OR (info = Endless) & ((major < 2) OR (major > 5)) THEN Fail(r, Syntax, at)
+    ELSIF (inside >= 0) & ((major # inside) OR (info = Endless)) THEN Fail(r, Syntax, at) END;
+    ReadHead(r, at, major, info, n);
+    IF (major = Simple) & (info = 24) & (n >= 0) & (n < 32) THEN Fail(r, Syntax, start) END;
+    IF ((major >= List) & (major <= Tag) OR (info = Endless)) & (depth + 1 > MaxDepth) THEN Fail(r, TooLarge, start) END;
+    INC(r.items); left := MaxItems - r.items;
+    IF (r.items > MaxItems) OR (info # Endless)
+       & ((major = List) & ((n < 0) OR (n > left)) OR (major = Map) & ((n < 0) OR (n > left DIV 2))) THEN Fail(r, TooLarge, start) END
+  END;
+  IF r.status = Ok THEN
+    made := New(major, n, empty); node[made].info := info; node[made].start := start;
+    IF major = Tag THEN
+      member := Item(r, at, depth + 1, -1); Put(made, member); at := node[member].stop
+    ELSIF ((major = Bytes) OR (major = Characters)) & (info # Endless) THEN
+      IF (n < 0) OR (n > MaxString) THEN Fail(r, TooLarge, start) END;
+      Need(r, at, n, start);
+      IF r.status = Ok THEN
+        node[made].data := Parts.Of(r.data, at, n); INC(at, n);
+        IF (major = Characters) & ~IsText(node[made].data) THEN Fail(r, Syntax, start) END
+      END
+    ELSIF (major >= Bytes) & (major <= Map) THEN
+      IF major = Map THEN n := 2 * n END;
+      more := (info = Endless) OR (n > 0);
+      WHILE more & (r.status = Ok) DO
+        Need(r, at, 1, at);
+        IF r.status # Ok THEN (* it ends here *)
+        ELSIF (info = Endless) & (r.data[at] = 255) THEN
+          IF (major = Map) & ODD(count) THEN Fail(r, Syntax, at) END;
+          INC(at); more := FALSE
+        ELSE
+          IF major < List THEN member := Item(r, at, depth + 1, major) ELSE member := Item(r, at, depth + 1, -1) END;
+          IF r.status = Ok THEN
+            IF major < List THEN joined := joined + node[member].data ELSE Put(made, member) END;
+            at := node[member].stop; INC(count); more := (info = Endless) OR (count < n)
+          END
+        END
+      END;
+      node[made].data := joined
+    END;
+    IF major >= Bytes THEN IF major < Tag THEN node[made].n := 0 END END;
+    node[made].stop := at
+  END
+RETURN made
+END Item;
+
+(* Get ready to read data. window is where it must end, or -1. *)
+PROCEDURE Open*(VAR r: Reader; data: BYTES; window: INTEGER);
+VAR fresh: Reader;
+BEGIN
+  r := fresh; r.data := data; r.limit := LEN(data);
+  IF (window >= 0) & (window < r.limit) THEN r.limit := window; r.cut := TRUE END
+END Open;
+
+PROCEDURE Read*(VAR r: Reader): INTEGER;
+RETURN Item(r, 0, 0, -1)
+END Read;
+
+(* The bytes of a value written in the diagnostic notation of RFC 8949, with less of it:
+   whole numbers, 'text', b'bytes', [lists], {maps}, null, true, false, a tag as 6(1),
+   and h followed by the hexadecimal digits of CBOR that is ready. Maps stay in the order written, and a label
+   can come twice. *)
+PROCEDURE Written*(text: STRING): BYTES;
+VAR at: INTEGER; data: BYTES;
+
+  PROCEDURE Skip;
+  BEGIN WHILE (at < LEN(text)) & (text[at] = " ") DO INC(at) END
+  END Skip;
+
+  PROCEDURE Take(c: CHAR): BOOLEAN;
+  VAR yes: BOOLEAN;
+  BEGIN
+    Skip; yes := (at < LEN(text)) & (text[at] = c); IF yes THEN INC(at) END
+  RETURN yes
+  END Take;
+
+  PROCEDURE Is(word: STRING): BOOLEAN;
+  VAR i: INTEGER;
+  BEGIN
+    WHILE (i < LEN(word)) & (at + i < LEN(text)) & (text[at + i] = word[i]) DO INC(i) END;
+    IF i = LEN(word) THEN INC(at, i) END
+  RETURN i = LEN(word)
+  END Is;
+
+  PROCEDURE Quoted(): BYTES;
+  VAR s: STRING;
+  BEGIN
+    WHILE text[at] # "'" DO s := s + STR(text[at]); INC(at) END; INC(at)
+  RETURN Text.Encode(s)
+  END Quoted;
+
+  PROCEDURE Digit(): INTEGER;
+  VAR value: INTEGER;
+  BEGIN
+    value := -1;
+    IF at < LEN(text) THEN
+      IF (text[at] >= "0") & (text[at] <= "9") THEN value := ORD(text[at]) - ORD("0")
+      ELSIF (text[at] >= "a") & (text[at] <= "f") THEN value := ORD(text[at]) - ORD("a") + 10 END
+    END;
+    IF value >= 0 THEN INC(at) END
+  RETURN value
+  END Digit;
+
+  PROCEDURE Value(): BYTES;
+  VAR out, inner: BYTES; count, high, n, d: INTEGER; minus: BOOLEAN;
+  BEGIN
+    Skip;
+    IF Take("[") THEN
+      WHILE ~Take("]") DO inner := inner + Value(); INC(count); IF Take(",") THEN END END;
+      out := Short(List, count) + inner
+    ELSIF Take("{") THEN
+      WHILE ~Take("}") DO
+        inner := inner + Value(); ASSERT(Take(":")); inner := inner + Value(); INC(count); IF Take(",") THEN END
+      END;
+      out := Short(Map, count) + inner
+    ELSIF Is("null") THEN out := Parts.One(0F6H)
+    ELSIF Is("true") THEN out := Parts.One(0F5H)
+    ELSIF Is("false") THEN out := Parts.One(0F4H)
+    ELSIF Is("b'") THEN out := AsBytes(Quoted())
+    ELSIF Is("'") THEN inner := Quoted(); out := Short(Characters, LEN(inner)) + inner
+    ELSIF Is("h") THEN
+      high := Digit();
+      WHILE high >= 0 DO out := out + Parts.One(16 * high + Digit()); high := Digit() END
+    ELSE
+      minus := Is("-"); d := Digit(); ASSERT((d >= 0) & (d < 10));
+      WHILE d >= 0 DO n := 10 * n + d; d := Digit() END;
+      IF Take("(") THEN out := Short(Tag, n) + Value(); ASSERT(Take(")"))
+      ELSIF minus THEN out := Short(Negative, n - 1)
+      ELSE out := Short(Unsigned, n) END
+    END
+  RETURN out
+  END Value;
+BEGIN
+  data := Value(); Skip; ASSERT(at = LEN(text))
+RETURN data
+END Written;
+END Tree.

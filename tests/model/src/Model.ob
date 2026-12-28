@@ -1,0 +1,368 @@
+MODULE Model;
+(* A second implementation of what oberon-cose does, to compare with. It shares no code and no
+   structure with the library: CBOR is read into a tree first, and the rules of COSE are applied
+   to the tree. *)
+IMPORT T := Tree, Curves, Hashes, Parts;
+
+CONST
+  Ok* = 0; Syntax* = 1; Truncated* = 2; Unsupported* = 3; TooLarge* = 4; WrongAlgorithm* = 5;
+  NotAuthentic* = 6; InvalidKey* = 7; Detached* = 8; Attached* = 9;
+
+  EdDSA* = -8; ES256* = -7; ES384* = -35; HMAC* = 5;
+  Sign1* = 18; Mac0* = 17;           (* the tags *)
+  MaxHeader = 16384; MaxLabels = 128;
+
+TYPE
+  Key* = RECORD
+    algorithm*: INTEGER; secret*, public*, id*: BYTES;     (* public: one coordinate, or both *)
+    kind*: INTEGER                                         (* the tag of its messages *)
+  END;
+
+  Headers* = RECORD algorithm*: INTEGER; type*: BYTES; format*: INTEGER; id*: BYTES END;
+
+  Message* = RECORD
+    status*, at*: INTEGER;
+    kind*: INTEGER;                  (* the tag, or 0 *)
+    protected*, payload*, signature*: BYTES; sent*: BOOLEAN;
+    signed*, loose*: Headers
+  END;
+
+  Options* = RECORD type*, id*, associated*: BYTES; detached*, untagged*: BOOLEAN END;
+
+  Labels = RECORD count: INTEGER; name: ARRAY MaxLabels OF BYTES; vector: BOOLEAN END;   (* vector: 5 or 6 was there *)
+
+(* ---- Keys ---- *)
+
+PROCEDURE Curve(algorithm: INTEGER): INTEGER;
+VAR which: INTEGER;
+BEGIN IF algorithm = ES256 THEN which := Curves.P256 ELSE which := Curves.P384 END
+RETURN which
+END Curve;
+
+PROCEDURE MakeKey*(algorithm: INTEGER; secret, id: BYTES; VAR key: Key);
+BEGIN
+  key.algorithm := algorithm; key.secret := secret; key.id := id; key.kind := Sign1;
+  IF algorithm = HMAC THEN key.kind := Mac0
+  ELSIF algorithm = EdDSA THEN key.public := Curves.EdPublic(secret)
+  ELSE key.public := Curves.Public(Curve(algorithm), secret) END
+END MakeKey;
+
+PROCEDURE SignData*(key: Key; data: BYTES): BYTES;
+VAR signature: BYTES;
+BEGIN
+  IF key.algorithm = HMAC THEN signature := Hashes.Hmac256(key.secret, data)
+  ELSIF key.algorithm = EdDSA THEN signature := Curves.EdSign(key.secret, key.public, data)
+  ELSE signature := Curves.Sign(Curve(key.algorithm), key.secret, data) END
+RETURN signature
+END SignData;
+
+PROCEDURE Right*(key: Key; data, signature: BYTES): BOOLEAN;
+VAR right: BOOLEAN;
+BEGIN
+  IF key.algorithm = HMAC THEN right := Hashes.Hmac256(key.secret, data) = signature
+  ELSIF key.algorithm = EdDSA THEN right := Curves.EdVerify(key.public, data, signature)
+  ELSE right := Curves.Verify(Curve(key.algorithm), key.public, data, signature) END
+RETURN right
+END Right;
+
+(* The entries of its COSE_Key, as a map of the tree. *)
+PROCEDURE Entries*(key: Key): INTEGER;
+VAR map, size: INTEGER;
+BEGIN
+  map := T.Group(T.Map);
+  T.Set(map, T.Number(1), T.Number(2 - ORD(key.algorithm = EdDSA))); T.Set(map, T.Number(3), T.Number(key.algorithm));
+  IF LEN(key.id) > 0 THEN T.Set(map, T.Number(2), T.String(key.id)) END;
+  IF key.algorithm = EdDSA THEN T.Set(map, T.Number(-1), T.Number(6)); T.Set(map, T.Number(-2), T.String(key.public))
+  ELSE
+    size := Curves.Size(Curve(key.algorithm));
+    T.Set(map, T.Number(-1), T.Number(1 + ORD(key.algorithm = ES384)));
+    T.Set(map, T.Number(-2), T.String(Parts.Of(key.public, 0, size)));
+    T.Set(map, T.Number(-3), T.String(Parts.From(key.public, size)))
+  END
+RETURN map
+END Entries;
+
+(* ---- Headers ---- *)
+
+(* Labels are the same if their shortest forms are. *)
+PROCEDURE IsLabel(v: INTEGER): BOOLEAN;
+RETURN (T.node[v].kind <= T.Negative) OR (T.node[v].kind = T.Characters)
+END IsLabel;
+
+PROCEDURE ReadMap(VAR r: T.Reader; VAR seen: Labels): INTEGER;
+VAR map, k, i: INTEGER; name: BYTES;
+BEGIN
+  map := T.Read(r);
+  IF r.status = Ok THEN
+    IF T.node[map].kind # T.Map THEN T.Fail(r, Syntax, T.node[map].start)
+    ELSE
+      k := T.node[map].first;
+      WHILE (k # T.None) & (r.status = Ok) DO
+        IF ~IsLabel(k) THEN T.Fail(r, Syntax, T.node[k].start)
+        ELSE
+          name := T.Encode(k); i := 0;
+          WHILE (i < seen.count) & (seen.name[i] # name) DO INC(i) END;
+          IF i < seen.count THEN T.Fail(r, Syntax, T.node[k].start)
+          ELSIF i = MaxLabels THEN T.Fail(r, TooLarge, T.node[k].start)
+          ELSE seen.name[i] := name; INC(seen.count) END
+        END;
+        k := T.node[T.node[k].next].next
+      END
+    END
+  END
+RETURN map
+END ReadMap;
+
+(* A whole number that fits 64 bits with a sign. *)
+PROCEDURE Whole(VAR r: T.Reader; v: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  IF T.node[v].kind > T.Negative THEN T.Fail(r, Syntax, T.node[v].start)
+  ELSIF T.node[v].n < 0 THEN T.Fail(r, Unsupported, T.node[v].start)
+  ELSIF T.node[v].kind = T.Negative THEN value := -1 - T.node[v].n
+  ELSE value := T.node[v].n END
+RETURN value
+END Whole;
+
+(* A list of labels, not empty. *)
+PROCEDURE CheckLabels(VAR r: T.Reader; v: INTEGER);
+VAR m: INTEGER;
+BEGIN
+  IF (T.node[v].kind # T.List) OR (T.node[v].first = T.None) THEN T.Fail(r, Syntax, T.node[v].start)
+  ELSE
+    m := T.node[v].first;
+    WHILE m # T.None DO IF ~IsLabel(m) THEN T.Fail(r, Syntax, T.node[m].start) END; m := T.node[m].next END
+  END
+END CheckLabels;
+
+PROCEDURE ReadHeaders(VAR r: T.Reader; signed: BOOLEAN; VAR seen: Labels; VAR h: Headers; VAR size: INTEGER);
+VAR map, k, v, m, critical, label: INTEGER;
+BEGIN
+  h.format := -1; map := ReadMap(r, seen); critical := T.None;
+  IF r.status = Ok THEN k := T.node[map].first; size := T.node[map].stop ELSE k := T.None END;
+  WHILE (k # T.None) & (r.status = Ok) DO
+    v := T.node[k].next; label := 0;
+    IF T.node[k].kind = T.Unsigned THEN label := T.node[k].n END;
+    IF label = 1 THEN
+      IF T.node[v].kind = T.Characters THEN T.Fail(r, Unsupported, T.node[v].start) ELSE h.algorithm := Whole(r, v) END
+    ELSIF label = 2 THEN
+      IF ~signed THEN T.Fail(r, Syntax, T.node[v].start)
+      ELSE
+        CheckLabels(r, v); critical := v;
+        IF r.status = Ok THEN
+          m := T.node[v].first;
+          WHILE m # T.None DO
+            IF (T.node[m].kind # T.Unsigned) OR (T.node[m].n < 1) OR (T.node[m].n > 4) THEN T.Fail(r, Unsupported, T.node[v].start) END;
+            m := T.node[m].next
+          END
+        END
+      END
+    ELSIF label = 3 THEN
+      IF T.node[v].kind = T.Characters THEN h.type := T.node[v].data
+      ELSE h.format := Whole(r, v); IF h.format < 0 THEN T.Fail(r, Syntax, T.node[v].start) END END
+    ELSIF label = 4 THEN
+      IF T.node[v].kind = T.Bytes THEN h.id := T.node[v].data ELSE T.Fail(r, Syntax, T.node[v].start) END
+    ELSIF (label = 5) OR (label = 6) THEN
+      (* IV and Partial IV exclude each other in the whole message. *)
+      IF seen.vector THEN T.Fail(r, Syntax, T.node[v].start) ELSE seen.vector := TRUE END
+    END;
+    k := T.node[v].next
+  END;
+  IF (r.status = Ok) & (critical # T.None) THEN
+    m := T.node[critical].first;
+    WHILE m # T.None DO IF T.Find(map, m) = T.None THEN T.Fail(r, Syntax, 0) END; m := T.node[m].next END
+  END
+END ReadHeaders;
+
+(* ---- Messages ---- *)
+
+(* A byte string in one piece or many. What is wrong with it is told of its beginning. *)
+PROCEDURE ReadString(VAR r: T.Reader; VAR at: INTEGER; most: INTEGER): BYTES;
+VAR start, major, info, n, inner, total: INTEGER; endless, more: BOOLEAN; data: BYTES;
+BEGIN
+  start := at; T.ReadHead(r, at, major, info, n);
+  IF (r.status = Ok) & (major # T.Bytes) THEN T.Fail(r, Syntax, start) END;
+  endless := info = T.Endless; more := r.status = Ok;
+  WHILE more DO
+    IF endless THEN
+      T.ReadHead(r, at, major, inner, n);
+      IF r.status # Ok THEN more := FALSE
+      ELSIF (major = T.Simple) & (inner = T.Endless) THEN more := FALSE
+      ELSIF (major # T.Bytes) OR (inner = T.Endless) THEN T.Fail(r, Syntax, start); more := FALSE END
+    END;
+    IF more THEN
+      IF (n < 0) OR (n > LEN(r.data) - at) OR (n > most - total) THEN
+        IF (n < 0) OR (n > most - total) THEN T.Fail(r, TooLarge, start) ELSE T.Fail(r, Truncated, start) END
+      ELSE data := data + Parts.Of(r.data, at, n); INC(at, n); INC(total, n) END;
+      more := endless & (r.status = Ok)
+    END
+  END;
+  IF r.status # Ok THEN r.at := start END
+RETURN data
+END ReadString;
+
+PROCEDURE Parse*(data: BYTES; VAR message: Message);
+CONST NoLimit = 7FFFFFFFFFFFFFFFH;
+VAR r, inner: T.Reader; fresh: Message; m: Message; at, start, major, info, n, size: INTEGER; endless: BOOLEAN; seen: Labels;
+
+  (* A string without a limit cannot be too large, only cut off. *)
+  PROCEDURE Unlimited(): BYTES;
+  VAR value: BYTES; before: INTEGER;
+  BEGIN
+    before := r.status; value := ReadString(r, at, NoLimit);
+    IF (before = Ok) & (r.status = TooLarge) THEN r.status := Truncated END
+  RETURN value
+  END Unlimited;
+BEGIN
+  m := fresh; m.signed.format := -1; m.loose.format := -1; T.Open(r, data, -1); start := 0;
+  T.ReadHead(r, at, major, info, n);
+  IF (r.status = Ok) & (major = T.Tag) THEN
+    IF info = T.Endless THEN T.Fail(r, Syntax, 0)
+    ELSIF (n # Mac0) & (n # Sign1) THEN T.Fail(r, Unsupported, 0)
+    ELSE m.kind := n; start := at; T.ReadHead(r, at, major, info, n) END
+  END;
+  endless := info = T.Endless;
+  IF r.status # Ok THEN (* that was all *)
+  ELSIF major # T.List THEN T.Fail(r, Syntax, start)
+  ELSIF ~endless & (n # 4) THEN
+    IF (m.kind = 0) & ((n = 3) OR (n = 5)) THEN T.Fail(r, Unsupported, start) ELSE T.Fail(r, Syntax, start) END
+  END;
+  start := at;
+  IF r.status = Ok THEN m.protected := ReadString(r, at, MaxHeader) END;
+  IF (r.status = Ok) & (LEN(m.protected) > 0) THEN
+    T.Open(inner, m.protected, MaxHeader); ReadHeaders(inner, TRUE, seen, m.signed, size);
+    IF inner.status = Truncated THEN T.Fail(r, Syntax, start)
+    ELSIF inner.status # Ok THEN T.Fail(r, inner.status, start)
+    ELSIF size # LEN(m.protected) THEN T.Fail(r, Syntax, start) END
+  END;
+  IF r.status = Ok THEN
+    T.Open(inner, Parts.From(data, at), MaxHeader); ReadHeaders(inner, FALSE, seen, m.loose, size);
+    IF inner.status # Ok THEN T.Fail(r, inner.status, at + inner.at) ELSE INC(at, size) END
+  END;
+  IF r.status = Ok THEN
+    m.sent := (at = LEN(data)) OR (data[at] # 0F6H);
+    IF m.sent THEN m.payload := Unlimited() ELSE INC(at) END
+  END;
+  IF (r.status = Ok) & (m.kind = 0) & (at < LEN(data)) & (data[at] DIV 32 = T.List) THEN T.Fail(r, Unsupported, at) END;
+  IF r.status = Ok THEN m.signature := Unlimited() END;
+  IF (r.status = Ok) & endless THEN
+    start := at; T.ReadHead(r, at, major, info, n);
+    IF (r.status = Ok) & ((major # T.Simple) OR (info # T.Endless)) THEN T.Fail(r, Syntax, start) END
+  END;
+  IF (r.status = Ok) & (at # LEN(data)) THEN T.Fail(r, Syntax, at) END;
+  m.status := r.status; m.at := r.at; IF r.status = Ok THEN m.at := -1 END;
+  message := m
+END Parse;
+
+PROCEDURE ToBeSigned*(kind: INTEGER; protected, associated, payload: BYTES): BYTES;
+VAR context: BYTES;
+BEGIN
+  IF kind = Mac0 THEN context := T.Written("'MAC0'") ELSE context := T.Written("'Signature1'") END
+RETURN T.Short(T.List, 4) + context + T.AsBytes(protected) + T.AsBytes(associated) + T.AsBytes(payload)
+END ToBeSigned;
+
+(* What a verification says. detached is used if apart. *)
+PROCEDURE Verify*(key: Key; m: Message; associated: BYTES; apart: BOOLEAN; detached: BYTES): INTEGER;
+VAR status: INTEGER; payload: BYTES;
+BEGIN
+  payload := m.payload; IF apart THEN payload := detached END;
+  IF m.status # Ok THEN status := m.status
+  ELSIF (m.kind # 0) & (m.kind # key.kind) THEN status := Unsupported
+  ELSIF m.signed.algorithm # key.algorithm THEN status := WrongAlgorithm
+  ELSIF ~m.sent & ~apart THEN status := Detached
+  ELSIF m.sent & apart THEN status := Attached
+  ELSIF Right(key, ToBeSigned(key.kind, m.protected, associated, payload), m.signature) THEN status := Ok
+  ELSE status := NotAuthentic END
+RETURN status
+END Verify;
+
+(* A message as it is written, from the bytes of its protected header and of its other map. *)
+PROCEDURE Join*(tag: INTEGER; protected, loose, payload: BYTES; sent: BOOLEAN; signature: BYTES): BYTES;
+VAR data: BYTES;
+BEGIN
+  IF tag # 0 THEN data := T.Short(T.Tag, tag) END;
+  data := data + T.Short(T.List, 4) + T.AsBytes(protected) + loose;
+  IF sent THEN data := data + T.AsBytes(payload) ELSE data := data + Parts.One(0F6H) END
+RETURN data + T.AsBytes(signature)
+END Join;
+
+(* What the library writes. *)
+PROCEDURE Sign*(key: Key; payload: BYTES; options: Options): BYTES;
+VAR map, tag: INTEGER; protected: BYTES;
+BEGIN
+  map := T.Group(T.Map); T.Set(map, T.Number(1), T.Number(key.algorithm));
+  IF LEN(options.type) > 0 THEN T.Set(map, T.Number(3), T.New(T.Characters, 0, options.type)) END;
+  IF LEN(options.id) > 0 THEN T.Set(map, T.Number(4), T.String(options.id)) END;
+  protected := T.Encode(map); tag := key.kind; IF options.untagged THEN tag := 0 END
+RETURN Join(tag, protected, T.Written("{}"), payload, ~options.detached,
+            SignData(key, ToBeSigned(key.kind, protected, options.associated, payload)))
+END Sign;
+
+(* A COSE_Key: the status, and the public key. *)
+PROCEDURE ReadKey*(data: BYTES; VAR key: Key): INTEGER;
+VAR r: T.Reader; none, seen: Labels; fresh, k: Key; map, label, v, status, type, curve, m: INTEGER; x, y: BYTES; bad: BOOLEAN; size: INTEGER;
+
+  PROCEDURE Get(label: INTEGER): INTEGER;
+  RETURN T.Find(map, T.Number(label))
+  END Get;
+
+  PROCEDURE Small(label: INTEGER): INTEGER;
+  VAR v, value: INTEGER;
+  BEGIN
+    v := Get(label); value := -1;
+    IF (v # T.None) & (T.node[v].kind = T.Unsigned) THEN value := T.node[v].n END
+  RETURN value
+  END Small;
+
+  PROCEDURE Coordinate(label: INTEGER): BYTES;
+  VAR v: INTEGER; data: BYTES;
+  BEGIN
+    v := Get(label); IF (v # T.None) & (T.node[v].kind = T.Bytes) THEN data := T.node[v].data END
+  RETURN data
+  END Coordinate;
+BEGIN
+  k := fresh; T.Open(r, data, MaxHeader); seen := none; map := ReadMap(r, seen);
+  IF r.status = Ok THEN label := T.node[map].first ELSE label := T.None END;
+  WHILE (label # T.None) & (r.status = Ok) DO
+    v := T.node[label].next;
+    IF (T.node[label].kind = T.Unsigned) & ((T.node[label].n = 1) OR (T.node[label].n = 3)) THEN
+      IF T.node[v].kind # T.Characters THEN m := Whole(r, v) END
+    ELSIF (T.node[label].kind = T.Negative) & (T.node[label].n = 0) THEN
+      IF T.node[v].kind <= T.Negative THEN m := Whole(r, v) END
+    ELSIF (T.node[label].kind = T.Unsigned) & (T.node[label].n = 2) THEN
+      IF T.node[v].kind # T.Bytes THEN T.Fail(r, Syntax, 0) END
+    ELSIF (T.node[label].kind = T.Unsigned) & (T.node[label].n = 4) THEN CheckLabels(r, v) END;
+    label := T.node[v].next
+  END;
+  status := r.status;
+  IF (status = Ok) & ((T.node[map].stop # LEN(data)) OR (Get(1) = T.None)) THEN status := Syntax END;
+  IF status = Ok THEN
+    type := Small(1); curve := Small(-1); x := Coordinate(-2); y := Coordinate(-3); k.id := Coordinate(2); k.kind := Sign1;
+    v := Get(-3); bad := Get(-4) # T.None;
+    IF (v # T.None) & (T.node[v].kind = T.Simple) & ((T.node[v].n = 20) OR (T.node[v].n = 21)) THEN bad := TRUE END;
+    v := Get(4);
+    IF v # T.None THEN
+      m := T.node[v].first;
+      WHILE (m # T.None) & ((T.node[m].kind # T.Unsigned) OR (T.node[m].n # 2)) DO m := T.node[m].next END;
+      IF m = T.None THEN bad := TRUE END
+    END;
+    IF (type = 1) & (curve = 6) THEN k.algorithm := EdDSA
+    ELSIF (type = 2) & (curve = 1) THEN k.algorithm := ES256
+    ELSIF (type = 2) & (curve = 2) THEN k.algorithm := ES384
+    ELSE bad := TRUE END;
+    IF bad THEN status := Unsupported
+    ELSIF k.algorithm = EdDSA THEN
+      k.public := x; IF (LEN(x) # 32) OR ~Curves.EdGood(x) THEN status := InvalidKey END
+    ELSE
+      k.public := x + y; size := Curves.Size(Curve(k.algorithm));
+      IF (LEN(x) # size) OR (LEN(y) # size) OR ~Curves.OnCurve(Curve(k.algorithm), k.public) THEN status := InvalidKey END
+    END
+  END;
+  IF status = Ok THEN
+    v := Get(3);
+    IF (v # T.None) & ((T.node[v].kind # T.Negative) OR (-1 - T.node[v].n # k.algorithm)) THEN status := WrongAlgorithm END
+  END;
+  key := k; IF status # Ok THEN key := fresh END
+RETURN status
+END ReadKey;
+END Model.

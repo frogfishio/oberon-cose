@@ -1,0 +1,407 @@
+MODULE ByHand;
+(* The cases made by hand. Headers are written as Tree.Written reads them. *)
+IMPORT T := Tree, M := Model, C := Checks, Curves, Loose, Parts, Text;
+
+CONST Media = "application/example"; Protected = "{1: -8, 3: 'application/example'}";
+
+VAR hello: BYTES;
+
+PROCEDURE W(text: STRING): BYTES;
+RETURN T.Written(text)
+END W;
+
+(* ---- Signing ---- *)
+
+PROCEDURE Signing*;
+VAR k: INTEGER; o, none: M.Options; x: BYTES;
+BEGIN
+  x := BYTES("x"::bytes);
+  FOR k := C.Ed TO C.Mac BY 3 DO
+    C.Signing(k, C.empty, none); C.Signing(k, BYTES("a"::bytes), none);
+    C.Signing(k, Parts.Repeat(x, 23), none); C.Signing(k, Parts.Repeat(x, 24), none);
+    C.Signing(k, Parts.Repeat(x, 255), none); C.Signing(k, Parts.Repeat(x, 256), none); C.Signing(k, Parts.Count(0, 768), none);
+    o := none; o.type := BYTES("application/json"::bytes); C.Signing(k, BYTES("{}"::bytes), o);
+    o := none; o.id := BYTES("11"::bytes); o.associated := BYTES("to: ann"::bytes); C.Signing(k, BYTES("{}"::bytes), o);
+    o := none; o.detached := TRUE; C.Signing(k, BYTES("apart"::bytes), o);
+    o.untagged := TRUE; C.Signing(k, C.empty, o);
+    o.type := BYTES("text/plain; charset="::bytes) + Parts.Hex("e282ac"::bytes); o.id := Parts.Count(0, 24); o.associated := Parts.Zeros(300);
+    C.Signing(k, BYTES("all of it"::bytes), o)
+  END
+END Signing;
+
+(* Two messages of the COSE working group's examples. OpenSSL finds their signatures right under the keys given here. *)
+PROCEDURE Published*;
+BEGIN
+  C.Check(C.Example, Parts.Hex("d28443a10126a10442313154546869732069732074686520636f6e74656e742e58408eb33e4ca31d1c465ab05aac34cc6b23d58fef5c083106c4d25a91aef0b0117e2af9a291aa32e14ab834dc56ed2a223444547e01f11d3b0916e5a4c345cacb36"::bytes), M.Ok);
+  C.Check(C.ExampleMac, Parts.Hex("d18443a10105a054546869732069732074686520636f6e74656e742e5820a1a848d3471f9d61ee49018d244c824772f223ad4f935293f1789fc3a08d8c58"::bytes), M.Ok)
+END Published;
+
+(* ---- Algorithms and signatures ---- *)
+
+(* The protected header that names this algorithm. *)
+PROCEDURE Named(algorithm: INTEGER): STRING;
+RETURN "{1: " + Text.FromInt(algorithm) + "}"
+END Named;
+
+PROCEDURE Good(k: INTEGER): STRING;
+RETURN Named(C.key[k].algorithm)
+END Good;
+
+(* Each key with each message, and the kinds of message confused. *)
+PROCEDURE Pairs*;
+VAR k, other, want: INTEGER; message: BYTES;
+BEGIN
+  FOR k := C.Ed TO C.Other DO
+    FOR other := C.Ed TO C.Other DO
+      message := C.Build(other, Good(other), "{}");
+      IF k = other THEN want := M.Ok ELSIF C.key[k].algorithm = C.key[other].algorithm THEN want := M.NotAuthentic ELSE want := M.WrongAlgorithm END;
+      IF C.key[k].kind # C.key[other].kind THEN C.Check(k, message, M.Unsupported) ELSE C.Check(k, message, want) END;
+      C.Check(k, Parts.From(message, 1), want)
+    END
+  END
+END Pairs;
+
+PROCEDURE Wrong(k, algorithm: INTEGER);
+BEGIN IF algorithm # C.key[k].algorithm THEN C.Check(k, C.Build(k, Named(algorithm), "{}"), M.WrongAlgorithm) END
+END Wrong;
+
+PROCEDURE Refused(k: INTEGER; protected: STRING; signature: BYTES);
+BEGIN C.Check(k, C.Forge(k, protected, signature), M.NotAuthentic)
+END Refused;
+
+PROCEDURE Algorithms*;
+VAR k, n: INTEGER; good: STRING; right, message, protected, x: BYTES;
+BEGIN
+  x := BYTES("x"::bytes);
+  FOR k := C.Ed TO C.Mac DO
+    good := Good(k); protected := W(good);
+    (* The right signature, and an algorithm that is wrong, missing, or in the wrong place. *)
+    Wrong(k, -8); Wrong(k, -7); Wrong(k, -35); Wrong(k, 5); Wrong(k, 4); Wrong(k, 6); Wrong(k, 7); Wrong(k, -9); Wrong(k, -19);
+    Wrong(k, -36); Wrong(k, -37); Wrong(k, -257); Wrong(k, 0); Wrong(k, 1); Wrong(k, 7FFFFFFFFFFFFFFFH);
+    C.Check(k, C.Build(k, "{}", "{}"), M.WrongAlgorithm);
+    C.Check(k, C.Make(k, C.empty, W("{}"), hello, C.empty, TRUE, TRUE), M.WrongAlgorithm);
+    C.Check(k, C.Make(k, C.empty, W(good), hello, C.empty, TRUE, TRUE), M.WrongAlgorithm);
+    C.Check(k, C.Build(k, "{4: b'x'}", good), M.WrongAlgorithm);
+    C.Check(k, C.Build(k, good, good), M.Syntax);
+    C.Check(k, C.Build(k, good, "{1: 0}"), M.Syntax);
+    C.Check(k, C.Build(k, "{1: h1b8000000000000000}", "{}"), M.Unsupported);
+    C.Check(k, C.Build(k, "{1: 'EdDSA'}", "{}"), M.Unsupported);
+    C.Check(k, C.Build(k, "{1: h4127}", "{}"), M.Syntax);
+    (* Signatures of a wrong length, zeros, and one with a bit changed. *)
+    right := C.Signature(k, protected, C.empty, hello); n := LEN(right);
+    Refused(k, good, C.empty); Refused(k, good, Parts.Of(right, 0, n - 1)); Refused(k, good, right + Parts.One(0));
+    Refused(k, good, Parts.Zeros(n)); Refused(k, good, Parts.Changed(right, n - 1, 1)); Refused(k, good, Parts.Changed(right, 0, 128));
+    (* The context string and the additional data are part of what is signed. *)
+    Refused(k, good, M.SignData(C.key[k], M.ToBeSigned(35 - C.key[k].kind, protected, C.empty, hello)));
+    Refused(k, good, C.Signature(k, protected, x, hello)); Refused(k, good, C.Signature(k, C.empty, C.empty, hello));
+    Refused(k, good, M.SignData(C.key[k], hello));
+    message := C.Make(k, protected, W("{}"), hello, x, TRUE, TRUE);
+    C.Verify(k, message, x, FALSE, C.empty, M.Ok, TRUE); C.Verify(k, message, BYTES("y"::bytes), FALSE, C.empty, M.NotAuthentic, TRUE);
+    (* Detached and attached. *)
+    message := C.Make(k, protected, W("{}"), hello, C.empty, TRUE, FALSE);
+    C.Check(k, message, M.Detached); C.CheckApart(k, message, hello, M.Ok); C.CheckApart(k, message, BYTES("hellO"::bytes), M.NotAuthentic);
+    C.CheckApart(k, C.Build(k, good, "{}"), hello, M.Attached);
+    C.Check(k, C.Make(k, protected, W("{}"), C.empty, C.empty, TRUE, TRUE), M.Ok);
+    C.CheckApart(k, C.Make(k, protected, W("{}"), C.empty, C.empty, TRUE, FALSE), C.empty, M.Ok)
+  END
+END Algorithms;
+
+(* ---- Headers ---- *)
+
+PROCEDURE P(protected, loose: STRING; want: INTEGER);
+BEGIN C.Check(C.Ed, C.Build(C.Ed, protected, loose), want)
+END P;
+
+PROCEDURE Headers*;
+BEGIN
+  (* Labels twice, in one header, in both, and in other spellings. *)
+  P("{1: -8, 1: -8}", "{}", M.Syntax); P("{1: -8, h1801: -8}", "{}", M.Syntax); P("{1: -7, 1: -8}", "{}", M.Syntax);
+  P("{1: -8, 99: 1, 99: 1}", "{}", M.Syntax); P("{1: -8, 'a': 1, 'a': 2}", "{}", M.Syntax); P("{1: -8, 'a': 1, h7f6161ff: 2}", "{}", M.Syntax);
+  P("{1: -8, 4: b'a'}", "{4: b'a'}", M.Syntax); P("{1: -8, 4: b'a'}", "{4: b'b'}", M.Syntax); P("{1: -8, 'a': 0}", "{'a': 0}", M.Syntax);
+  P("{1: -8, 3: 'a'}", "{3: 1}", M.Syntax); P("{1: -8}", "{4: b'a', 4: b'a'}", M.Syntax); P("{1: -8}", "{-70000: 0, -70000: 0}", M.Syntax);
+  P("{1: -8, 5: 0, -6: 0, '5': 0}", "{7: 0}", M.Ok); P("{1: -8, h1bffffffffffffffff: 0}", "{h3bffffffffffffffff: 0}", M.Ok); P("{1: -8, 'a': 0, 'b': 0}", "{'': 0}", M.Ok);
+  P("{1: -8, [1]: 0}", "{}", M.Syntax); P("{1: -8, b'a': 0}", "{}", M.Syntax); P("{1: -8, null: 0}", "{}", M.Syntax); P("{1: -8, hf90000: 0}", "{}", M.Syntax);
+  P("{1: -8, 1(1): 0}", "{}", M.Syntax);
+  (* A label that comes twice deeper inside is not a header. *)
+  P("{1: -8, 99: {1: 1, 1: 1}}", "{}", M.Ok);
+  (* crit *)
+  P("{1: -8, 2: [1]}", "{}", M.Ok); P("{1: -8, 2: [1, 2, 3, 4], 3: 0, 4: b''}", "{}", M.Ok); P("{2: [4, 4], 1: -8, 4: b''}", "{}", M.Ok);
+  P("{1: -8, 2: [99], 99: 0}", "{}", M.Unsupported); P("{1: -8, 2: [1, 99], 99: 0}", "{}", M.Unsupported); P("{1: -8, 2: ['a'], 'a': 0}", "{}", M.Unsupported);
+  P("{1: -8, 2: [5], 5: b'iv'}", "{}", M.Unsupported); P("{1: -8, 2: [0], 0: b'iv'}", "{}", M.Unsupported); P("{1: -8, 2: [-1], -1: 0}", "{}", M.Unsupported);
+  P("{1: -8, 2: [h1b8000000000000000], h1b8000000000000000: 0}", "{}", M.Unsupported);
+  P("{1: -8, 2: [64], 64: 0}", "{}", M.Unsupported); P("{1: -8, 2: []}", "{}", M.Syntax); P("{1: -8, 2: h9fff}", "{}", M.Syntax); P("{1: -8, 2: h9f01ff}", "{}", M.Ok);
+  P("{1: -8, 2: h9f1863ff, 99: 0}", "{}", M.Unsupported); P("{1: -8, 2: 1}", "{}", M.Syntax); P("{1: -8, 2: [[1]]}", "{}", M.Syntax); P("{1: -8, 2: [b'a']}", "{}", M.Syntax);
+  P("{1: -8, 2: [4]}", "{}", M.Syntax); P("{1: -8, 2: [4]}", "{4: b'a'}", M.Syntax); P("{1: -8}", "{2: [1]}", M.Syntax); P("{1: -8}", "{2: [99], 99: 0}", M.Syntax);
+  (* IV and Partial IV: never both, in one header or spread over the two, in either order and any spelling. One of them is no concern of ours. *)
+  P("{1: -8, 5: b'iv'}", "{}", M.Ok); P("{1: -8, 6: b'iv'}", "{}", M.Ok); P("{1: -8}", "{5: b'iv'}", M.Ok); P("{1: -8}", "{6: b'iv'}", M.Ok);
+  P("{1: -8, 5: b'iv', 6: b'p'}", "{}", M.Syntax); P("{6: b'p', 1: -8, 5: b'iv'}", "{}", M.Syntax); P("{1: -8}", "{5: b'iv', 6: b'p'}", M.Syntax);
+  P("{1: -8, 5: b'iv'}", "{6: b'p'}", M.Syntax); P("{1: -8, 6: b'p'}", "{99: 0, 5: b'iv'}", M.Syntax); P("{1: -8, h1805: b'iv'}", "{h1b0000000000000006: b'p'}", M.Syntax);
+  P("{1: -8, 5: 0, -6: 0, -7: 0}", "{'6': 0}", M.Ok); P("{1: -8, 6: 0, 99: {5: 0, 6: 0}}", "{98: [5, 6]}", M.Ok);
+  C.Check(C.Mac, C.Build(C.Mac, Good(C.Mac), "{5: b'iv', 6: b'p'}"), M.Syntax);
+  (* Types *)
+  P("{1: -8, 4: 'a'}", "{}", M.Syntax); P("{1: -8}", "{4: 1}", M.Syntax); P("{1: -8, 3: b'a'}", "{}", M.Syntax); P("{1: -8, 3: -1}", "{}", M.Syntax); P("{1: -8}", "{3: []}", M.Syntax);
+  P("{1: -8, 3: 0}", "{}", M.Ok); P("{1: -8, 3: 9223372036854775807}", "{}", M.Ok); P("{1: -8, 3: h1b8000000000000000}", "{}", M.Unsupported);
+  P("{1: -8, 3: 'a/b'}", "{4: b'id'}", M.Ok); P("{1: -8}", "{3: 'a/b', 4: b'id'}", M.Ok);
+  P("{1: true}", "{}", M.Syntax); P("{1: [-8]}", "{}", M.Syntax); P("{1: 2(h4107)}", "{}", M.Syntax)
+END Headers;
+
+(* ---- The frame ---- *)
+
+PROCEDURE E(message: BYTES; want: INTEGER);
+BEGIN C.Check(C.Ed, message, want)
+END E;
+
+PROCEDURE H(hex: STRING): BYTES;
+RETURN W("h" + hex)
+END H;
+
+(* The first count of these parts, but with change in place of number at, as a message. *)
+PROCEDURE Parted(part: ARRAY OF BYTES; count, tag, at: INTEGER; change: BYTES): BYTES;
+VAR data: BYTES; i: INTEGER;
+BEGIN
+  IF tag > 0 THEN data := T.Short(T.Tag, tag) END;
+  data := data + T.Short(T.List, count);
+  FOR i := 0 TO count - 1 DO IF i = at THEN data := data + change ELSE data := data + part[i] END END
+RETURN data
+END Parted;
+
+PROCEDURE Frame*;
+VAR right, body, signature, signer, pieces, start: BYTES; part: ARRAY 8 OF BYTES; i, count, width, want: INTEGER;
+
+  PROCEDURE Tagged(tag: INTEGER);
+  BEGIN E(T.Short(T.Tag, tag) + Parts.From(right, 1), M.Unsupported); E(T.Short(T.Tag, tag) + right, M.Unsupported)
+  END Tagged;
+
+  PROCEDURE Instead(at: INTEGER; text: STRING);
+  BEGIN E(Parted(part, 4, 18, at, W(text)), M.Syntax)
+  END Instead;
+
+  PROCEDURE Spelled(hex: STRING);
+  VAR message: BYTES;
+  BEGIN
+    message := C.Make(C.Ed, H(hex), W("{}"), hello, C.empty, TRUE, TRUE); E(message, M.Ok);
+    E(C.Forge(C.Ed, "{1: -8}", Parts.From(message, LEN(message) - 64)), M.NotAuthentic)
+  END Spelled;
+
+  PROCEDURE Broken(hex: STRING);
+  BEGIN E(C.Make(C.Ed, H(hex), W("{}"), hello, C.empty, TRUE, TRUE), M.Syntax)
+  END Broken;
+BEGIN
+  right := C.Build(C.Ed, "{1: -8}", "{}"); ASSERT(Parts.Of(right, 0, 6) = H("d28443a10127"));
+  Tagged(0); Tagged(16); Tagged(19); Tagged(24); Tagged(61); Tagged(96); Tagged(97); Tagged(98); Tagged(55799); Tagged(LSL(1, 63)); Tagged(-1);
+  E(H("d2") + right, M.Syntax); E(H("d2d2") + right, M.Syntax); E(H("d2d1") + right, M.Syntax); E(H("df") + right, M.Syntax);
+  body := Parts.From(right, 2);
+  FOR i := 0 TO 3 DO width := LSL(1, i); E(T.Head(T.Tag, 18, width) + T.Head(T.List, 4, width) + body, M.Ok) END;
+  signature := Parts.From(right, LEN(right) - 64);
+  part[0] := H("43a10127"); part[1] := W("{}"); part[2] := T.AsBytes(hello); part[3] := T.AsBytes(signature); FOR i := 4 TO 7 DO part[i] := W("0") END;
+  FOR count := 0 TO 7 DO
+    IF count # 4 THEN
+      E(Parted(part, count, 18, -1, C.empty), M.Syntax);
+      want := M.Syntax; IF (count = 3) OR (count = 5) THEN want := M.Unsupported END;
+      E(Parted(part, count, 0, -1, C.empty), want)
+    END
+  END;
+  signer := H("8183") + part[0] + part[1] + part[3];
+  E(Parted(part, 4, 0, 3, signer), M.Unsupported); E(Parted(part, 4, 98, 3, signer), M.Unsupported); E(Parted(part, 4, 18, 3, signer), M.Syntax);
+  E(H("d29f") + body + H("ff"), M.Ok); E(H("d29f") + body, M.Truncated); E(H("d29f") + body + H("00ff"), M.Syntax); E(H("d29f") + body + H("ffff"), M.Syntax);
+  Instead(0, "1"); Instead(0, "'a'"); Instead(0, "null"); Instead(0, "[]"); Instead(0, "{}"); Instead(0, "{1: -8}");
+  Instead(1, "1"); Instead(1, "b''"); Instead(1, "null"); Instead(1, "[]"); Instead(1, "'a'");
+  Instead(2, "1"); Instead(2, "'a'"); Instead(2, "[]"); Instead(2, "{}"); Instead(2, "false"); Instead(2, "hf7");
+  Instead(3, "1"); Instead(3, "'a'"); Instead(3, "null"); Instead(3, "{}");
+  E(right + Parts.One(0), M.Syntax); E(right + right, M.Syntax);
+  E(H("00"), C.None); E(H("80"), C.None); E(H("a0"), C.None); E(H("f6"), C.None); E(H("ff"), C.None);
+  E(H("5fff"), C.None); E(H("d2"), C.None); E(H("d2f6"), C.None); E(H("1c"), C.None); E(H("c0"), C.None);
+  (* Protected bytes that are not one map: the signature is right each time. *)
+  Broken("a1"); Broken("a101"); Broken("a1012700"); Broken("a10127a0"); Broken("27"); Broken("8127"); Broken("bf0127"); Broken("a1013c");
+  Broken("a10127ff"); Broken("f6"); Broken("43a10127"); Broken("a2012761ff00"); Broken("a2012709f801"); Broken("a2012709ff"); Broken("bf01ff"); Broken("bf012709ff");
+  (* Legal spellings of the protected header: verified as they came. *)
+  Spelled("a118013807"); Spelled("bf0127ff"); Spelled("b8010127");
+  Spelled("bb00000000000000011b00000000000000013b0000000000000007"); Spelled("a203000127");
+  (* Strings in pieces. *)
+  pieces := H("5f41a140420127ff") + H("bfff") + H("5f42686543") + BYTES("llo"::bytes) + H("ff5f");
+  FOR i := 0 TO 63 DO pieces := pieces + H("41") + Parts.Of(signature, i, 1) END;
+  E(H("d284") + pieces + H("ff"), M.Ok);
+  start := H("d28443a10127a0");
+  E(start + H("5f6168ff") + part[3], M.Syntax); E(start + H("5f5f4168ffff") + part[3], M.Syntax);
+  E(start + H("5f00ff") + part[3], M.Syntax); E(start + H("5ff6ff") + part[3], M.Syntax)
+END Frame;
+
+(* Lengths that lie. *)
+PROCEDURE Lies*;
+VAR body, signature: BYTES;
+
+  PROCEDURE Claim(n: INTEGER);
+  VAR want: INTEGER;
+  BEGIN
+    want := M.Truncated; IF (n < 0) OR (n > 16384) THEN want := M.TooLarge END;
+    E(H("d284") + T.Short(T.Bytes, n) + H("a10127"), want);
+    E(H("d28443a10127a0") + T.Short(T.Bytes, n) + hello, M.Truncated);
+    E(H("d28443a10127a0") + T.AsBytes(hello) + T.Short(T.Bytes, n) + Parts.Of(signature, 0, 20), M.Truncated);
+    E(H("d2") + T.Short(T.List, n) + body, C.None);
+    E(H("d28443a10127a104") + T.Short(T.Bytes, n) + hello, C.None);
+    E(H("d28443a10127") + T.Short(T.Map, n) + H("044161"), C.None);
+    E(H("d28443a10127a11863") + T.Short(T.List, n) + H("044161"), C.None)
+  END Claim;
+BEGIN
+  body := Parts.From(C.Build(C.Ed, "{1: -8}", "{}"), 2); signature := Parts.From(body, LEN(body) - 64);
+  Claim(24); Claim(255); Claim(65535); Claim(65536); Claim(80000000H); Claim(0FFFFFFFFH);
+  Claim(LSL(1, 62)); Claim(7FFFFFFFFFFFFFFFH); Claim(LSL(1, 63)); Claim(-1)
+END Lies;
+
+(* Nesting on both sides of the limit. The header map is one level. *)
+PROCEDURE Nesting*;
+VAR way, i, levels, want: INTEGER; deep: BYTES;
+BEGIN
+  FOR way := 0 TO 2 DO
+    FOR i := 0 TO 4 DO
+      levels := 30 + i; IF i = 4 THEN levels := 100 END;
+      IF way = 0 THEN deep := Parts.Repeat(H("81"), levels) ELSIF way = 1 THEN deep := Parts.Repeat(H("c1"), levels) ELSE deep := Parts.Repeat(H("9f"), levels) END;
+      deep := deep + Parts.One(0); IF way = 2 THEN deep := deep + Parts.Repeat(H("ff"), levels) END;
+      want := M.Ok; IF levels > 31 THEN want := M.TooLarge END;
+      E(C.Make(C.Ed, W("{1: -8}"), H("a11863") + deep, hello, C.empty, TRUE, TRUE), want);
+      E(C.Make(C.Ed, H("a201271863") + deep, W("{}"), hello, C.empty, TRUE, TRUE), want)
+    END
+  END
+END Nesting;
+
+(* ---- Keys ---- *)
+
+(* The key with one more entry, or with another value for this label. *)
+PROCEDURE With(k, label: INTEGER; value: BYTES; want: INTEGER);
+VAR map: INTEGER;
+BEGIN T.Reset; map := M.Entries(C.key[k]); T.Set(map, T.Number(label), T.Ready(value)); C.ReadKey(T.Encode(map), want)
+END With;
+
+(* A key in any encoding, with entries that mean nothing here. *)
+PROCEDURE Decorated(k: INTEGER);
+VAR map, i, pick, last, value: INTEGER; label: ARRAY 6 OF INTEGER;
+BEGIN
+  T.Reset; map := M.Entries(C.key[k]);
+  label[0] := T.Number(5); label[1] := T.Number(6); label[2] := T.Number(70); label[3] := T.Number(-5); label[4] := T.Number(-70); label[5] := T.Words("x");
+  (* Two of these are drawn first. *)
+  pick := Loose.Below(6); i := label[pick]; label[pick] := label[5];
+  pick := Loose.Below(5); last := label[pick];
+  value := Loose.Anything(0); T.Set(map, i, value); value := Loose.Anything(0); T.Set(map, last, value);
+  IF Loose.Chance() < 0.5 THEN
+    value := T.Group(T.List);
+    CASE Loose.Below(3) OF
+      0: T.Put(value, T.Number(2)) | 1: T.Put(value, T.Number(1)); T.Put(value, T.Number(2)) | 2: T.Put(value, T.Words("verify")); T.Put(value, T.Number(2))
+    END;
+    T.Set(map, T.Number(4), value)
+  END;
+  IF Loose.Chance() < 0.5 THEN T.Delete(map, T.Number(3)) END;
+  C.ReadKey(Loose.Spell(map), M.Ok)
+END Decorated;
+
+PROCEDURE KeyEntries(k: INTEGER);
+VAR x: BYTES; other: INTEGER; edwards: BOOLEAN;
+BEGIN
+  edwards := k = C.Ed; x := C.key[k].public; IF ~edwards THEN x := Parts.Of(x, 0, LEN(x) DIV 2) END;
+  With(k, 1, W("3"), M.Unsupported); With(k, 1, W("4"), M.Unsupported); With(k, 1, W("0"), M.Unsupported); With(k, 1, W("'OKP'"), M.Unsupported); With(k, 1, W("b''"), M.Syntax);
+  IF edwards THEN With(k, 1, W("2"), C.None) ELSE With(k, 1, W("1"), C.None) END;
+  With(k, 2, W("'a'"), M.Syntax); With(k, 2, W("1"), M.Syntax);
+  With(k, 3, W("-257"), M.WrongAlgorithm); With(k, 3, W("'a'"), M.WrongAlgorithm);
+  other := -8; IF edwards THEN other := -7 END; With(k, 3, W(Text.FromInt(other)), M.WrongAlgorithm); With(k, 3, W("null"), M.Syntax);
+  With(k, 4, W("[1]"), M.Unsupported); With(k, 4, W("['verify']"), M.Unsupported); With(k, 4, W("[]"), M.Syntax); With(k, 4, W("2"), M.Syntax);
+  With(k, -1, W("3"), M.Unsupported); With(k, -1, W("4"), M.Unsupported); With(k, -1, W("7"), M.Unsupported); With(k, -1, W("'a'"), M.Unsupported);
+  IF k = C.P256 THEN With(k, -1, W("2"), C.None) ELSE With(k, -1, W("1"), C.None) END;
+  With(k, -2, W("b''"), M.InvalidKey); With(k, -2, W("1"), M.InvalidKey); With(k, -2, T.AsBytes(Parts.Zeros(32)), C.None);
+  With(k, -2, T.AsBytes(Parts.Repeat(H("ff"), 32)), M.InvalidKey); With(k, -2, T.AsBytes(Parts.Repeat(H("ff"), 48)), M.InvalidKey);
+  With(k, -2, T.AsBytes(x + Parts.One(0)), M.InvalidKey); With(k, -2, T.AsBytes(Parts.One(0) + x), M.InvalidKey);
+  With(k, -2, T.AsBytes(Parts.Of(x, 0, LEN(x) - 1)), M.InvalidKey);
+  With(k, -3, W("true"), M.Unsupported); With(k, -3, W("false"), M.Unsupported); With(k, -4, T.AsBytes(Parts.Zeros(32)), M.Unsupported)
+END KeyEntries;
+
+(* The key without its entry number skip. *)
+PROCEDURE Without(k, skip: INTEGER): BYTES;
+VAR map, label, i: INTEGER;
+BEGIN
+  T.Reset; map := M.Entries(C.key[k]); label := T.node[map].first;
+  FOR i := 1 TO skip DO label := T.node[T.node[label].next].next END;
+  T.Delete(map, label)
+RETURN T.Encode(map)
+END Without;
+
+PROCEDURE Keys*;
+VAR k, i, size: INTEGER; whole, x, y, less, ends: BYTES;
+
+  PROCEDURE Point(x, y: BYTES);
+  VAR map: INTEGER;
+  BEGIN
+    T.Reset; map := M.Entries(C.key[k]); T.Set(map, T.Number(-2), T.String(x)); T.Set(map, T.Number(-3), T.String(y)); C.ReadKey(T.Encode(map), C.None)
+  END Point;
+
+  PROCEDURE Edwards(y: BYTES);
+  BEGIN C.ReadKey(H("a30101200621") + T.AsBytes(y), C.None)
+  END Edwards;
+BEGIN
+  FOR k := C.Ed TO C.P384 DO
+    T.Reset; whole := T.Encode(M.Entries(C.key[k])); C.ReadKey(whole, M.Ok);
+    FOR i := 1 TO 12 DO Decorated(k) END;
+    KeyEntries(k);
+    size := 6; IF k = C.Ed THEN size := 5 END;
+    FOR i := 0 TO size - 1 DO C.ReadKey(Without(k, i), C.None) END;
+    FOR i := 0 TO LEN(whole) - 1 DO C.ReadKey(Parts.Of(whole, 0, i), M.Truncated) END;
+    C.ReadKey(whole + Parts.One(0), M.Syntax); C.ReadKey(whole + Parts.One(255), M.Syntax); C.ReadKey(whole + whole, M.Syntax);
+    C.ReadKey(Parts.One(whole[0] + 1) + Parts.From(whole, 1) + H("024161"), M.Syntax); C.ReadKey(H("81") + whole, M.Syntax)
+  END;
+  (* The points of low order on Curve25519 that can be read, with 2 between them, and those above the prime. *)
+  less := Parts.Repeat(H("ff"), 30); ends := H("7f");
+  Edwards(Parts.Zeros(32)); Edwards(Parts.One(1) + Parts.Zeros(31)); Edwards(H("ec") + less + ends);
+  Edwards(Parts.One(2) + Parts.Zeros(31)); Edwards(H("ed") + less + ends); Edwards(H("ee") + less + ends);
+  (* Coordinates off the curve, and the opposite point, which is on it. *)
+  FOR k := C.P256 TO C.P384 DO
+    size := LEN(C.key[k].public) DIV 2; x := Parts.Of(C.key[k].public, 0, size); y := Parts.From(C.key[k].public, size);
+    Point(x, Parts.Changed(y, size - 1, 1)); Point(Parts.Changed(x, size - 1, 1), y); Point(Parts.Zeros(size), Parts.Zeros(size));
+    Point(x, Parts.From(Curves.Opposite(k - C.P256, C.key[k].public), size))
+  END
+END Keys;
+
+(* ---- COSE.Strict ---- *)
+
+(* Each message but the first ones has a right signature, and is COSE. *)
+PROCEDURE Strict*;
+VAR kind, right, claims, site: BYTES; o, plain: M.Options; at: INTEGER;
+
+  PROCEDURE No(message: BYTES);
+  BEGIN C.Strict(kind, message, C.empty, M.Unsupported)
+  END No;
+
+  (* Untagged, with this payload. *)
+  PROCEDURE Untagged(protected, loose: STRING): BYTES;
+  RETURN C.Make(C.Ed, W(protected), W(loose), hello, C.empty, FALSE, TRUE)
+  END Untagged;
+
+  PROCEDURE Signed(length: INTEGER): BYTES;
+  RETURN M.Join(0, W(Protected), W("{}"), hello, TRUE, Parts.Zeros(length))
+  END Signed;
+BEGIN
+  kind := Text.Encode(Media); claims := BYTES("claims"::bytes); site := BYTES("site"::bytes);
+  plain.type := kind; plain.untagged := TRUE;
+  right := M.Sign(C.key[C.Ed], claims, plain);
+  C.Strict(kind, right, C.empty, M.Ok); C.Strict(kind, M.Sign(C.key[C.Ed], C.empty, plain), C.empty, M.Ok);
+  o := plain; o.associated := site;
+  C.Strict(kind, M.Sign(C.key[C.Ed], claims, o), site, M.Ok); C.Strict(kind, M.Sign(C.key[C.Ed], claims, o), BYTES("sitE"::bytes), M.NotAuthentic);
+  C.Strict(kind, M.Sign(C.key[C.Other], claims, plain), C.empty, M.NotAuthentic);
+  o := plain; o.untagged := FALSE; No(M.Sign(C.key[C.Ed], claims, o));
+  o := plain; o.type := kind + BYTES("2"::bytes); No(M.Sign(C.key[C.Ed], claims, o));
+  o := plain; o.type := C.empty; No(M.Sign(C.key[C.Ed], claims, o));
+  o := plain; o.id := BYTES("a"::bytes); No(M.Sign(C.key[C.Ed], claims, o));
+  o := plain; o.detached := TRUE; No(M.Sign(C.key[C.Ed], claims, o));
+  No(Untagged(Protected, "{4: b'a'}")); No(Untagged(Protected, "{99: 0}")); No(Untagged("{1: -8, 3: 'application/example', 99: 0}", "{}"));
+  No(Untagged("{3: 'application/example', 1: -8}", "{}")); No(Untagged("{1: h3807, 3: 'application/example'}", "{}")); No(Untagged("{1: -8, 3: 0}", "{}"));
+  No(C.Make(C.Ed, H("bf") + Parts.From(W(Protected), 1) + H("ff"), W("{}"), hello, C.empty, FALSE, TRUE));
+  No(Untagged("{1: -7, 3: 'application/example'}", "{}")); No(Signed(63)); No(Signed(65));
+  (* 84 58 18 and 24 bytes of header come first; then a0 46 and the claims, and 58 40 and the signature. *)
+  ASSERT((Parts.Of(right, 0, 3) = H("845818")) & (Parts.Of(right, 27, 2) = H("a046")));
+  No(H("9804") + Parts.From(right, 1)); No(H("9f") + Parts.From(right, 1) + H("ff"));
+  No(Parts.Of(right, 0, 27) + H("b800") + Parts.From(right, 28)); No(Parts.Of(right, 0, 27) + H("bfff") + Parts.From(right, 28));
+  No(Parts.Of(right, 0, 28) + H("5806") + Parts.From(right, 29)); No(Parts.Of(right, 0, 28) + H("5f46") + claims + H("ff") + Parts.From(right, 35));
+  No(Parts.Of(right, 0, 35) + H("590040") + Parts.From(right, 37)); No(H("84590018") + Parts.From(right, 3));
+  o := plain; o.type := C.empty; C.Strict(C.empty, M.Sign(C.key[C.Ed], claims, o), C.empty, M.Unsupported);
+  FOR at := 0 TO LEN(right) - 1 BY 7 DO C.Strict(kind, Parts.Of(right, 0, at), C.empty, M.Truncated) END;
+  C.Strict(kind, right + Parts.One(0), C.empty, M.Syntax)
+END Strict;
+
+BEGIN hello := BYTES("hello"::bytes)
+END ByHand.

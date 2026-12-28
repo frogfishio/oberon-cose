@@ -1,0 +1,182 @@
+MODULE COSE.Internal.Entries;
+
+(* Private to this package. Walks one CBOR map with labels, the shape of COSE headers and keys,
+   and refuses a label that comes twice. Every well-formed CBOR value is walked, also in long
+   forms and with indefinite lengths. *)
+IMPORT Bytes, Managed := Bytes.Managed, C := CBOR, U := Bits.U64, Strings := Text, UTF8 := Text.UTF8;
+
+CONST
+  Ok* = 0; Syntax* = 1; Truncated* = 2; Unsupported* = 3; TooLarge* = 4;
+
+  MaxHeader* = 16384;   (* encoded bytes of one map. LIMITS.md#size-of-a-header *)
+  MaxLabels* = 128;     (* labels in one Labels. LIMITS.md#labels *)
+  MaxDepth* = 32;       (* levels of nesting, the map is the first. LIMITS.md#nesting *)
+
+TYPE
+  (* A label is an integer or a text. *)
+  Label* = RECORD
+    kind: INTEGER;
+    number: UINT64;     (* n, or n of -1 - n *)
+    text: BYTES;
+    value*: INTEGER;    (* the integer, or 0 when it is a text or does not fit *)
+    small*: BOOLEAN     (* value holds it *)
+  END;
+
+  Labels* = RECORD count: INTEGER; item: ARRAY MaxLabels OF Label END;
+
+  Walk* = RECORD
+    reader: C.Reader;
+    buffer: ARRAY MaxHeader OF BYTE;
+    live: Bytes.Range;
+    whole: BOOLEAN;       (* buffer holds everything up to the end of the source *)
+    event: C.Event;       (* the first event of the value, or the last one read from it *)
+    status*: INTEGER;
+    errorAt*: INTEGER     (* offset from the start of the map *)
+  END;
+
+PROCEDURE Fail*(VAR w: Walk; status: INTEGER);
+BEGIN w.status := status; w.errorAt := w.event.offset END Fail;
+
+PROCEDURE Step(VAR w: Walk): BOOLEAN;
+VAR status: INTEGER;
+BEGIN
+  status := C.Next(w.reader, w.buffer, w.live, w.whole, w.event);
+  IF status # C.Ready THEN
+    w.errorAt := C.ErrorAt(w.reader);
+    IF status = C.Truncated THEN w.status := Truncated
+    ELSIF status = C.NeedMore THEN w.status := TooLarge; w.errorAt := 0
+    ELSIF (status = C.TooLarge) OR (status = C.TooDeep) OR (status = C.TooMany) THEN w.status := TooLarge
+    ELSE w.status := Syntax END
+  END;
+  RETURN w.status = Ok
+END Step;
+
+(* Begin with the map that starts at offset at of source. *)
+PROCEDURE Start*(VAR w: Walk; source: BYTES; at: INTEGER);
+VAR limits: C.Limits; part: Bytes.Range;
+BEGIN
+  part.start := at; part.count := LEN(source) - at; w.whole := part.count <= MaxHeader;
+  IF ~w.whole THEN part.count := MaxHeader END;
+  ASSERT(Managed.CopyFrom(source, part, w.buffer, 0));
+  w.live.start := 0; w.live.count := part.count;
+  C.Full(limits); limits.depth := MaxDepth; ASSERT(C.Reset(w.reader, limits));
+  w.status := Ok; w.errorAt := -1;
+  IF Step(w) & (w.event.kind # C.Map) THEN Fail(w, Syntax) END
+END Start;
+
+(* Encoded bytes read so far. After the last entry, the size of the map. *)
+PROCEDURE Size*(w: Walk): INTEGER;
+BEGIN RETURN C.Offset(w.reader) END Size;
+
+PROCEDURE Payload(w: Walk): BYTES;
+VAR piece: BYTES;
+BEGIN
+  ASSERT(Managed.FreezeRange(w.buffer, MaxHeader, w.event.payload, piece) = Managed.Ok);
+  RETURN piece
+END Payload;
+
+(* The whole string that begins with the current event, its pieces joined. *)
+PROCEDURE Join(VAR w: Walk; VAR value: BYTES);
+VAR all: BYTES;
+BEGIN
+  IF ~w.event.indefinite THEN all := Payload(w)
+  ELSE
+    WHILE Step(w) & (w.event.kind # C.Break) DO all := all + Payload(w) END
+  END;
+  IF w.status = Ok THEN value := all END
+END Join;
+
+PROCEDURE ReadLabel(VAR w: Walk; VAR label: Label);
+VAR none: BYTES;
+BEGIN
+  label.kind := w.event.kind; label.number := w.event.arg; label.text := none;
+  label.value := 0; label.small := C.AsInt(w.event, label.value);
+  IF label.kind = C.String THEN Join(w, label.text)
+  ELSIF (label.kind # C.Unsigned) & (label.kind # C.Negative) THEN Fail(w, Syntax) END
+END ReadLabel;
+
+PROCEDURE Same(a, b: Label): BOOLEAN;
+BEGIN
+  RETURN (a.kind = b.kind) & ((a.kind = C.String) & (a.text = b.text) OR (a.kind # C.String) & (a.number = b.number))
+END Same;
+
+(* Go to the next entry, whatever is left of the last one. FALSE at the end and after a failure. *)
+PROCEDURE Next*(VAR w: Walk; VAR seen: Labels; VAR label: Label): BOOLEAN;
+VAR i, offset: INTEGER; more: BOOLEAN;
+BEGIN
+  more := (w.status = Ok) & ~w.event.complete;
+  IF more THEN
+    (* Skip what is inside the last value. The map may end in there. *)
+    REPEAT more := Step(w) UNTIL ~more OR w.event.complete OR (w.event.depth = 1);
+    more := more & ~w.event.complete
+  END;
+  IF more THEN
+    offset := w.event.offset; ReadLabel(w, label);
+    IF w.status = Ok THEN
+      i := 0;
+      WHILE (i < seen.count) & ~Same(seen.item[i], label) DO INC(i) END;
+      IF i < seen.count THEN w.status := Syntax; w.errorAt := offset
+      ELSIF i = MaxLabels THEN w.status := TooLarge; w.errorAt := offset
+      ELSE seen.item[i] := label; INC(seen.count) END
+    END;
+    more := (w.status = Ok) & Step(w)
+  END;
+  RETURN more
+END Next;
+
+PROCEDURE IsText*(w: Walk): BOOLEAN;
+BEGIN RETURN w.event.kind = C.String END IsText;
+
+PROCEDURE IsBytes*(w: Walk): BOOLEAN;
+BEGIN RETURN w.event.kind = C.ByteString END IsBytes;
+
+PROCEDURE IsInteger*(w: Walk): BOOLEAN;
+BEGIN RETURN (w.event.kind = C.Unsigned) OR (w.event.kind = C.Negative) END IsInteger;
+
+PROCEDURE IsBoolean*(w: Walk): BOOLEAN;
+BEGIN RETURN w.event.kind = C.Boolean END IsBoolean;
+
+(* These read the value of the entry. One of another type is Syntax. *)
+PROCEDURE TakeInteger*(VAR w: Walk; VAR value: INTEGER);
+BEGIN
+  IF ~IsInteger(w) THEN Fail(w, Syntax)
+  ELSIF ~C.AsInt(w.event, value) THEN Fail(w, Unsupported) END
+END TakeInteger;
+
+PROCEDURE TakeBytes*(VAR w: Walk; VAR value: BYTES);
+BEGIN
+  IF w.event.kind # C.ByteString THEN Fail(w, Syntax)
+  ELSE Join(w, value) END
+END TakeBytes;
+
+PROCEDURE TakeText*(VAR w: Walk; VAR value: STRING);
+VAR data: BYTES; at: INTEGER;
+BEGIN
+  IF w.event.kind # C.String THEN Fail(w, Syntax)
+  ELSE
+    Join(w, data);
+    IF w.status = Ok THEN ASSERT(Strings.Decode(data, value, at) = UTF8.Ok) END
+  END
+END TakeText;
+
+(* A list of at least one label. Integers from 0 through 63 go into small, all others set other. *)
+PROCEDURE TakeLabels*(VAR w: Walk; VAR small: SET; VAR other: BOOLEAN);
+VAR label: Label; left: INTEGER; endless: BOOLEAN;
+BEGIN
+  small := {}; other := FALSE;
+  IF (w.event.kind # C.Array) OR ~w.event.indefinite & (w.event.closed > 0) THEN Fail(w, Syntax)
+  ELSE
+    endless := w.event.indefinite; left := 1;
+    IF ~endless THEN left := U.ToWord(w.event.arg) END;
+    WHILE (left > 0) & Step(w) DO
+      IF endless & (w.event.kind = C.Break) THEN
+        left := 0; IF (small = {}) & ~other THEN Fail(w, Syntax) END
+      ELSE
+        ReadLabel(w, label);
+        IF label.small & (label.value >= 0) & (label.value < 64) THEN INCL(small, label.value) ELSE other := TRUE END;   (* LIMITS.md#fixed-by-the-standard *)
+        IF ~endless THEN DEC(left) END
+      END
+    END
+  END
+END TakeLabels;
+END COSE.Internal.Entries.

@@ -1,0 +1,72 @@
+(** One exact form of COSE_Sign1 with Ed25519, for protocols in which a message has a single spelling.
+
+    The form is: no tag, the protected header {1: -8, 3: media type} and nothing else in it, an empty unprotected header, the payload inside, a
+    signature of 64 bytes, and deterministic CBOR. Every other message is refused, also when its signature is right. If your protocol does
+    not ask for this, take COSE. *)
+MODULE COSE.Strict;
+IMPORT Crypto.Ed25519, COSE, M := COSE.Internal.Message;
+
+CONST
+  (** It worked. After a call that verifies: the signature is right. *)
+  Ok* = COSE.Ok;
+  (** Not a well-formed message, a label that comes twice, or both IV and Partial IV. *)
+  Syntax* = COSE.Syntax;
+  (** The message ends early. *)
+  Truncated* = COSE.Truncated;
+  (** It is COSE, but not of this form or of another media type. From `Sign`: the media type is empty. *)
+  Unsupported* = COSE.Unsupported;
+  (** A header is over `MaxHeader` or `MaxLabels` of COSE, or over 32 levels of nesting. *)
+  TooLarge* = COSE.TooLarge;
+  (** The signature is wrong. It never says in what way. *)
+  NotAuthentic* = COSE.NotAuthentic;
+  (** The key was never set, or is malformed or unsafe. *)
+  InvalidKey* = COSE.InvalidKey;
+
+(** The protected header for this media type, as CBOR. To compare with another program. *)
+PROCEDURE Protected*(mediaType: STRING): BYTES;
+VAR none: BYTES;
+BEGIN RETURN M.Protect(COSE.EdDSA, mediaType, none) END Protected;
+
+(** The bytes that are signed, for a key that is kept elsewhere or to compare with another program. **Take care with the order: payload,
+    associated**, as in `Sign`. *)
+PROCEDURE ToBeSigned*(mediaType: STRING; payload, associated: BYTES): BYTES;
+BEGIN RETURN M.ToBeSigned(M.Sign1, Protected(mediaType), associated, payload) END ToBeSigned;
+
+(** Sign `payload` for this media type and pack both into `message`. `associated` is signed and NOT sent; the receiver must give the same
+    bytes. It may be empty.
+
+    **WARNING: `payload` comes first and everyone can read it in the message. If you exchange `payload` and `associated`, the status is
+    Ok all the same, and the message holds what was meant to stay with you.** No call can notice this.
+
+    Unsupported if `mediaType` is empty, InvalidKey if the key was never set, TooLarge if the header needs more than `MaxHeader` of COSE. `message`
+    stays as it was unless the status is Ok. *)
+PROCEDURE Sign*(key: Ed25519.PrivateKey; mediaType: STRING; payload, associated: BYTES; VAR message: BYTES): INTEGER;
+VAR options: COSE.SignOptions; status: INTEGER;
+BEGIN
+  options.contentType := mediaType; options.associated := associated; options.untagged := TRUE;
+  IF mediaType = "" THEN status := Unsupported ELSE status := COSE.SignWith(key, payload, options, message) END;
+  RETURN status
+END Sign;
+
+(** Give the payload if `message` has exactly this form and media type, and its signature is right for `associated`. Otherwise `payload` stays
+    as it was.
+    Unsupported: it is COSE, but not of this form or of another media type. NotAuthentic: the signature is wrong, also for the wrong key
+    or other additional data. InvalidKey: the key was never set or is unsafe. Otherwise Syntax, Truncated or TooLarge. *)
+PROCEDURE Verify*(key: Ed25519.PublicKey; mediaType: STRING; message, associated: BYTES; VAR payload: BYTES): INTEGER;
+VAR m: M.Parts; status, at: INTEGER;
+BEGIN
+  status := M.Parse(message, m, at);
+  IF status = Ok THEN
+    (* There is one way to write the form, so a message that has it equals what we would write. *)
+    IF (mediaType = "") OR (LEN(m.signature) # Ed25519.SignatureSize)
+       OR (message # M.Write(M.Untagged, Protected(mediaType), m.payload, FALSE, m.signature)) THEN status := Unsupported
+    ELSE
+      status := Ed25519.VerifyBytes(key, M.ToBeSigned(M.Sign1, m.protected, associated, m.payload), m.signature);
+      IF status = Ed25519.Ok THEN payload := m.payload; status := Ok
+      ELSIF status = Ed25519.InvalidKey THEN status := InvalidKey
+      ELSE status := NotAuthentic END
+    END
+  END;
+  RETURN status
+END Verify;
+END COSE.Strict.

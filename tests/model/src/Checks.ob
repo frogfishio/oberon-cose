@@ -1,0 +1,114 @@
+MODULE Checks;
+(* The keys of the cases, and one case of each kind. What the author expects of a case is
+   asserted, so that the model cannot be wrong alone; None expects nothing. *)
+IMPORT T := Tree, M := Model, O := Output, Parts;
+
+CONST
+  None* = O.None; Ed* = 0; P256* = 1; P384* = 2; Mac* = 3; Other* = 4; Example* = 5; ExampleMac* = 6; Keys* = 7;
+
+VAR key*: ARRAY Keys OF M.Key; empty*: BYTES;
+
+(* One verification. The status and the place are left out unless exact, or if the message is right. *)
+PROCEDURE Verify*(k: INTEGER; message, associated: BYTES; apart: BOOLEAN; detached: BYTES; want: INTEGER; exact: BOOLEAN);
+VAR m: M.Message; status, at, size: INTEGER; payload, line: BYTES;
+BEGIN
+  T.Reset; M.Parse(message, m); at := m.at; status := M.Verify(key[k], m, associated, apart, detached);
+  ASSERT((want = None) OR (status = want));
+  payload := m.payload; IF apart THEN payload := detached END;
+  size := 64; IF k = P384 THEN size := 96 ELSIF key[k].algorithm = M.HMAC THEN size := 32 END;
+  IF ((status = M.Ok) OR (status = M.NotAuthentic)) & (LEN(m.signature) = size) THEN
+    O.Judge(k, key[k], M.ToBeSigned(key[k].kind, m.protected, associated, payload), m.signature, status = M.Ok)
+  END;
+  O.Case("V");
+  O.Number(line, k); O.Number(line, ORD(apart));
+  IF exact THEN O.Number(line, status); O.Number(line, at)
+  ELSE O.Number(line, -ORD(status # M.Ok)); O.Number(line, -2) END;
+  O.Line(line); line := empty;
+  O.Field(line, message); O.Field(line, associated); O.Field(line, detached); O.Line(line);
+  IF status = M.Ok THEN
+    line := empty; O.Field(line, payload); O.Field(line, m.signed.type); O.Number(line, m.signed.format);
+    O.Field(line, m.signed.id); O.Field(line, m.protected); O.Line(line)
+  END
+END Verify;
+
+PROCEDURE Check*(k: INTEGER; message: BYTES; want: INTEGER);
+BEGIN Verify(k, message, empty, FALSE, empty, want, TRUE)
+END Check;
+
+PROCEDURE CheckApart*(k: INTEGER; message, detached: BYTES; want: INTEGER);
+BEGIN Verify(k, message, empty, TRUE, detached, want, TRUE)
+END CheckApart;
+
+(* What the library must write, and that it is right. *)
+PROCEDURE Signing*(k: INTEGER; payload: BYTES; options: M.Options);
+VAR message, line: BYTES;
+BEGIN
+  T.Reset; message := M.Sign(key[k], payload, options); O.Case("S");
+  O.Number(line, k); O.Field(line, payload); O.Field(line, options.type); O.Field(line, options.id); O.Field(line, options.associated);
+  O.Number(line, ORD(options.detached)); O.Number(line, ORD(options.untagged)); O.Field(line, message); O.Line(line);
+  IF options.detached THEN Verify(k, message, options.associated, TRUE, payload, M.Ok, TRUE)
+  ELSE Verify(k, message, options.associated, FALSE, empty, M.Ok, TRUE) END
+END Signing;
+
+PROCEDURE ReadKey*(data: BYTES; want: INTEGER);
+VAR status: INTEGER; read: M.Key; line, again: BYTES;
+BEGIN
+  T.Reset; status := M.ReadKey(data, read); ASSERT((want = None) OR (status = want));
+  IF status = M.Ok THEN again := T.Encode(M.Entries(read)) END;
+  O.Case("K"); O.Number(line, status); O.Number(line, read.algorithm); O.Field(line, read.id);
+  O.Field(line, data); O.Field(line, again); O.Line(line)
+END ReadKey;
+
+(* What COSE.Strict must say, from its definition: the only right message is the one built here. *)
+PROCEDURE Strict*(type, message, associated: BYTES; want: INTEGER);
+VAR m: M.Message; status, map: INTEGER; protected, payload, line: BYTES;
+BEGIN
+  T.Reset; M.Parse(message, m); status := m.status;
+  IF status = M.Ok THEN
+    status := M.Unsupported;
+    map := T.Group(T.Map); T.Set(map, T.Number(1), T.Number(M.EdDSA)); T.Set(map, T.Number(3), T.New(T.Characters, 0, type));
+    protected := T.Encode(map);
+    IF m.sent & (LEN(m.signature) = 64) & (LEN(type) > 0)
+       & (message = Parts.Hex("84"::bytes) + T.AsBytes(protected) + Parts.Hex("a0"::bytes) + T.AsBytes(m.payload) + Parts.Hex("5840"::bytes) + m.signature) THEN
+      IF M.Right(key[Ed], M.ToBeSigned(M.Sign1, protected, associated, m.payload), m.signature) THEN status := M.Ok; payload := m.payload
+      ELSE status := M.NotAuthentic END
+    END
+  END;
+  ASSERT(status = want);
+  O.Case("T"); O.Number(line, status); O.Field(line, type); O.Field(line, message); O.Field(line, associated); O.Field(line, payload); O.Line(line)
+END Strict;
+
+(* ---- Messages with anything in them ---- *)
+
+(* The bytes that are signed for key k. *)
+PROCEDURE Signature*(k: INTEGER; protected, associated, payload: BYTES): BYTES;
+RETURN M.SignData(key[k], M.ToBeSigned(key[k].kind, protected, associated, payload))
+END Signature;
+
+(* A message with these bytes, whatever they are, rightly signed. *)
+PROCEDURE Make*(k: INTEGER; protected, loose, payload, associated: BYTES; tagged, sent: BOOLEAN): BYTES;
+VAR tag: INTEGER;
+BEGIN
+  IF tagged THEN tag := key[k].kind END
+RETURN M.Join(tag, protected, loose, payload, sent, Signature(k, protected, associated, payload))
+END Make;
+
+(* The usual one: tagged, with the payload "hello". The headers are written as Tree.Written has them. *)
+PROCEDURE Build*(k: INTEGER; protected, loose: STRING): BYTES;
+RETURN Make(k, T.Written(protected), T.Written(loose), BYTES("hello"::bytes), empty, TRUE, TRUE)
+END Build;
+
+PROCEDURE Forge*(k: INTEGER; protected: STRING; signature: BYTES): BYTES;
+RETURN M.Join(key[k].kind, T.Written(protected), T.Written("{}"), BYTES("hello"::bytes), TRUE, signature)
+END Forge;
+
+BEGIN
+  M.MakeKey(M.EdDSA, Parts.Count(0, 32), BYTES("ada"::bytes), key[Ed]);
+  M.MakeKey(M.ES256, Parts.Hex("00000000000000001234567890abcdef 0000000000000000000000000000004d"::bytes), BYTES("p256"::bytes), key[P256]);
+  (* 0xFEDCBA0987654321 times 2 to the 300th, plus 99 *)
+  M.MakeKey(M.ES384, Parts.Hex("00000fedcba0987654321000000000000000000000000000000000000000000000000000000000000000000000000063"::bytes), BYTES("p384"::bytes), key[P384]);
+  M.MakeKey(M.HMAC, Parts.Count(100, 32), BYTES("mac"::bytes), key[Mac]);
+  M.MakeKey(M.EdDSA, Parts.Count(1, 32), BYTES("bob"::bytes), key[Other]);
+  M.MakeKey(M.ES256, Parts.Hex("57c92077664146e876760c9520d054aa93c3afb04e306705db6090308507b4d3"::bytes), BYTES("11"::bytes), key[Example]);
+  M.MakeKey(M.HMAC, Parts.Hex("849b57219dae48de646d07dbb533566e976686457c1491be3a76dcea6c427188"::bytes), empty, key[ExampleMac])
+END Checks.

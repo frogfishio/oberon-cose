@@ -1,0 +1,194 @@
+(** Signed messages of RFC 9052: COSE_Sign1, signed with Ed25519 and verified with Ed25519, ES256 or ES384.
+
+    `Sign` and `Verify` are all that most programs need. `SignWith`, `VerifyWith` and `VerifyDetached` add a content type, a key identifier
+    and additional data, or keep the payload out of the message. COSE.Mac0 does the same with a shared secret, COSE.Keys
+    reads public keys, and COSE.Strict allows one exact form only.
+
+    The key that you give decides the algorithm. The message must name the same one in its protected header, and can choose nothing.
+
+    Every call that gives a status gives Ok, which is 0, or another of the constants here. After a failure every result is as it was before.
+    COSE does not stop anyone from sending a right message twice, and does not say when or for whom it was made: put that into the payload
+    or into the additional data. *)
+MODULE COSE;
+IMPORT Math, Crypto.Ed25519, Crypto.ECDSA, Keys := COSE.Keys, E := COSE.Internal.Entries, M := COSE.Internal.Message;
+
+CONST
+  (** It worked. After a call that verifies: the signature is right. *)
+  Ok* = M.Ok;
+  (** Not a well-formed message or key, a label that comes twice, or both IV and Partial IV. *)
+  Syntax* = M.Syntax;
+  (** The message ends early. *)
+  Truncated* = M.Truncated;
+  (** Another kind of message, an algorithm given as text, or a critical header that this library does not know and must not ignore. *)
+  Unsupported* = M.Unsupported;
+  (** A header is over `MaxHeader`, `MaxLabels` or 32 levels of nesting. *)
+  TooLarge* = M.TooLarge;
+  (** The protected header does not name the algorithm of the key. *)
+  WrongAlgorithm* = M.WrongAlgorithm;
+  (** The signature is wrong. It never says in what way. *)
+  NotAuthentic* = M.NotAuthentic;
+  (** The key was never set, or is malformed or unsafe. *)
+  InvalidKey* = M.InvalidKey;
+  (** The payload is not in the message. Give it to `VerifyDetached`. *)
+  Detached* = M.Detached;
+  (** `VerifyDetached` was called, and the message has a payload of its own. *)
+  Attached* = M.Attached;
+
+  (** The most encoded bytes that one header may have. *)
+  MaxHeader* = E.MaxHeader;
+  (** The most labels that both headers of a message may have together. *)
+  MaxLabels* = E.MaxLabels;
+
+  (** The number of the algorithm EdDSA in COSE, here always Ed25519. *)
+  EdDSA* = Keys.EdDSA;
+  (** The number of ECDSA with SHA-256, here always on P-256. *)
+  ES256* = Keys.ES256;
+  (** The number of ECDSA with SHA-384, here always on P-384. *)
+  ES384* = Keys.ES384;
+  (** The number of HMAC 256/256, which COSE.Mac0 uses. *)
+  HMAC256* = Keys.HMAC256;
+  (** For `kind` of UnverifiedHeaders: the message has no tag, so it does not say what it is. *)
+  Untagged* = M.Untagged;
+  (** For `kind` of UnverifiedHeaders: the message says that it is a COSE_Mac0. *)
+  Mac0Tag* = M.Mac0;
+  (** For `kind` of UnverifiedHeaders: the message says that it is a COSE_Sign1. *)
+  Sign1Tag* = M.Sign1;
+
+TYPE
+  (** What `SignWith` puts into a message. A new variable asks for a plain one: tagged, with its payload inside. `contentType` and
+      `keyId` go into the protected header, so they are signed. **`associated` is signed and NOT sent**: the receiver must give the
+      same bytes. With `detached` the payload is not sent either. *)
+  SignOptions* = RECORD
+    contentType*: STRING;     (* a media type such as application/json *)
+    keyId*: BYTES;            (* tells the receiver which key to take *)
+    associated*: BYTES;       (* external additional data: signed, not sent *)
+    detached*: BOOLEAN;       (* leave the payload out of the message *)
+    untagged*: BOOLEAN        (* leave out the tag that says what this is *)
+  END;
+
+  (** What a right signature covers, and nothing else: `payload`, `contentType` (or `contentFormat`, a number, or -1), `keyId`, and
+      `protected`, the whole protected header as CBOR for entries of your own. What is not there is empty. *)
+  Opened* = M.Opened;
+
+  (** What a message says about itself before anything is checked. **Anyone can write anything here.** `algorithm` is 0 when the
+      protected header names none, `contentFormat` is -1 when there is none, and `kind` is `Untagged`, `Mac0Tag` or `Sign1Tag`. *)
+  UnverifiedHeaders* = RECORD
+    algorithm*: INTEGER;      (* 0 when the protected header names none *)
+    contentType*: STRING; contentFormat*: INTEGER; keyId*: BYTES;
+    detached*: BOOLEAN;
+    kind*: INTEGER            (* Untagged, Mac0Tag or Sign1Tag *)
+  END;
+
+(** One sentence about a status, for a log or a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The operation succeeded."
+  ELSIF status = Syntax THEN text := "This is not a well-formed COSE message or key."
+  ELSIF status = Truncated THEN text := "The message ends early."
+  ELSIF status = Unsupported THEN text := "This kind of message, key or critical header is not supported."
+  ELSIF status = TooLarge THEN text := "A header is over the limit."
+  ELSIF status = WrongAlgorithm THEN text := "The protected header does not name the algorithm of this key."
+  ELSIF status = NotAuthentic THEN text := "The message or its signature was changed, or the key does not fit."
+  ELSIF status = InvalidKey THEN text := "The key is missing, malformed or unsafe."
+  ELSIF status = Detached THEN text := "The payload is not in the message and must be given."
+  ELSIF status = Attached THEN text := "The payload is in the message although it was given separately."
+  ELSE text := "The status is not one of this library." END;
+  RETURN text
+END Describe;
+
+(** Sign `payload` with options and pack all into `message`. The key identifier is not taken from the key: set it in `options`.
+    InvalidKey if the key was never set, TooLarge if content type and key identifier need more than `MaxHeader` bytes. *)
+PROCEDURE SignWith*(key: Ed25519.PrivateKey; payload: BYTES; options: SignOptions; VAR message: BYTES): INTEGER;
+VAR protected, signature: BYTES; status, kind: INTEGER;
+BEGIN
+  protected := M.Protect(EdDSA, options.contentType, options.keyId);
+  IF LEN(protected) > MaxHeader THEN status := TooLarge
+  ELSIF Ed25519.SignBytes(key, M.ToBeSigned(M.Sign1, protected, options.associated, payload), signature) # Ed25519.Ok THEN
+    status := InvalidKey
+  ELSE
+    IF options.untagged THEN kind := M.Untagged ELSE kind := M.Sign1 END;
+    message := M.Write(kind, protected, payload, options.detached, signature); status := Ok
+  END;
+  RETURN status
+END SignWith;
+
+(** Sign `payload` and pack both into `message`. **Everyone can read the payload**: it is signed, not encrypted. The message does not say
+    which key signed it; `SignWith` can add that. It fails only with InvalidKey, for a key that was never set. *)
+PROCEDURE Sign*(key: Ed25519.PrivateKey; payload: BYTES; VAR message: BYTES): INTEGER;
+VAR plain: SignOptions;
+BEGIN RETURN SignWith(key, payload, plain, message) END Sign;
+
+PROCEDURE Open(key: Keys.PublicKey; message: BYTES; detached: BOOLEAN; payload, associated: BYTES; VAR opened: Opened): INTEGER;
+VAR m: M.Parts; status: INTEGER;
+BEGIN
+  IF Keys.AlgorithmOf(key) = 0 THEN status := InvalidKey
+  ELSE status := M.Examine(message, M.Sign1, Keys.AlgorithmOf(key), detached, m) END;
+  IF status = Ok THEN
+    IF detached THEN m.payload := payload END;
+    status := Keys.Verify(key, M.ToBeSigned(M.Sign1, m.protected, associated, m.payload), m.signature);
+    IF status = Ok THEN M.Release(m, opened) END
+  END;
+  RETURN status
+END Open;
+
+(** Verify a message with any public key of COSE.Keys, and give all that the signature covers. `associated` is what the sender signed and did
+    not send; give an empty value if there is none.
+    NotAuthentic if the signature is wrong, also for the wrong key or other additional data. WrongAlgorithm if the message is made for another
+    algorithm, Detached if the payload is not inside. Otherwise InvalidKey, Unsupported, TooLarge, Syntax or Truncated.
+    **Ok does not say that anybody looked at every header.** An entry that this library does not know and that is not in `crit`, such as an expiry
+    date, is only in `protected` of `opened`. Read it there with CBOR.Document, and refuse a message whose date is missing, strange or over: the
+    README shows how.
+    `opened` stays as it was unless the status is Ok, so look at the status first. *)
+PROCEDURE VerifyWith*(key: Keys.PublicKey; message, associated: BYTES; VAR opened: Opened): INTEGER;
+VAR none: BYTES;
+BEGIN RETURN Open(key, message, FALSE, none, associated, opened) END VerifyWith;
+
+(** Verify a message without its payload, which you give because it came another way. The statuses are those of `VerifyWith`, but a message
+    that has a payload of its own is Attached. **Take care with the order: message, payload, associated.** *)
+PROCEDURE VerifyDetached*(key: Keys.PublicKey; message, payload, associated: BYTES; VAR opened: Opened): INTEGER;
+BEGIN RETURN Open(key, message, TRUE, payload, associated, opened) END VerifyDetached;
+
+(** Give the payload if its Ed25519 signature is right. Otherwise `payload` stays as it was. The statuses are those of `VerifyWith`. A key
+    identifier or content type in the message is not shown; `VerifyWith` gives them. *)
+PROCEDURE Verify*(key: Ed25519.PublicKey; message: BYTES; VAR payload: BYTES): INTEGER;
+VAR any: Keys.PublicKey; none: BYTES; opened: Opened; status: INTEGER;
+BEGIN
+  Keys.FromEd25519(key, any); status := VerifyWith(any, message, none, opened);
+  IF status = Ok THEN payload := opened.payload END;
+  RETURN status
+END Verify;
+
+(** Give the payload if its signature is right by ES256, with a key on P-256, or by ES384, with a key on P-384. Otherwise `payload` stays as
+    it was. The statuses are those of `VerifyWith`. *)
+PROCEDURE VerifyECDSA*(key: ECDSA.PublicKey; message: BYTES; VAR payload: BYTES): INTEGER;
+VAR any: Keys.PublicKey; none: BYTES; opened: Opened; status: INTEGER;
+BEGIN
+  Keys.FromECDSA(key, any); status := VerifyWith(any, message, none, opened);
+  IF status = Ok THEN payload := opened.payload END;
+  RETURN status
+END VerifyECDSA;
+
+(** Look at the headers to choose a key. **NOTHING here is checked**: use it for that choice only, and take what you act on from the Opened
+    that `VerifyWith` gives. The payload is not shown. Ok says only that the message can be read. Otherwise Syntax, Truncated, Unsupported or
+    TooLarge, and `headers` stays as it was. *)
+PROCEDURE PeekUnverified*(message: BYTES; VAR headers: UnverifiedHeaders): INTEGER;
+VAR m: M.Parts; status, at: INTEGER;
+BEGIN
+  status := M.Parse(message, m, at);
+  IF status = Ok THEN
+    headers.kind := m.kind; headers.detached := m.detached; headers.algorithm := m.signed.algorithm;
+    (* A label stands in one of the two headers at most, so one side of each is empty. *)
+    headers.keyId := m.signed.keyId + m.loose.keyId;
+    headers.contentType := m.signed.contentType + m.loose.contentType;
+    headers.contentFormat := Math.Max(m.signed.contentFormat, m.loose.contentFormat)
+  END;
+  RETURN status
+END PeekUnverified;
+
+(** To find a mistake: the offset of the item at which `message` stops being readable, or -1 if all of it can be read. -1 does not say
+    that the signature is right. *)
+PROCEDURE ErrorAt*(message: BYTES): INTEGER;
+VAR m: M.Parts; status, at: INTEGER;
+BEGIN status := M.Parse(message, m, at); RETURN at END ErrorAt;
+END COSE.

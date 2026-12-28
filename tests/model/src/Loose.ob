@@ -1,0 +1,157 @@
+MODULE Loose;
+(* Legal CBOR in every encoding there is, chosen by the seeded random numbers. The draws and
+   their order must stay, or other cases come out. *)
+IMPORT T := Tree, Parts, Twister;
+
+CONST Seed = 9052; Top = -7FFFFFFFFFFFFFFFH - 1;     (* 2 to the 63rd, without a sign *)
+
+VAR random: Twister.State;
+
+(* 0 to n - 1. *)
+PROCEDURE Below*(n: INTEGER): INTEGER;
+RETURN Twister.Range(random, 0, n)
+END Below;
+
+(* A number from 0 up to 1. *)
+PROCEDURE Chance*(): REAL;
+RETURN Twister.Fraction(random)
+END Chance;
+
+PROCEDURE Noise*(count: INTEGER): BYTES;
+VAR data: BYTES; i, word: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO data := data + Parts.One(Twister.NextByte(random, i, count - i, word)) END
+RETURN data
+END Noise;
+
+PROCEDURE SomeBytes*(most: INTEGER): BYTES;
+RETURN Noise(Below(most))
+END SomeBytes;
+
+PROCEDURE SomeText*(most: INTEGER): BYTES;
+VAR data: BYTES; i, c, count: INTEGER;
+BEGIN
+  count := Below(most);
+  FOR i := 1 TO count DO
+    c := Below(10);
+    IF c < 6 THEN data := data + Parts.Of(Parts.Hex("616263 2f2b20"::bytes), c, 1)       (* abc/+ and a space *)
+    ELSIF c = 6 THEN data := data + Parts.Hex("c3a9"::bytes)
+    ELSIF c = 7 THEN data := data + Parts.Hex("e282ac"::bytes)
+    ELSIF c = 8 THEN data := data + Parts.Hex("f09f9880"::bytes)
+    ELSE data := data + Parts.One(0) END
+  END
+RETURN data
+END SomeText;
+
+(* ---- Any spelling of a value ---- *)
+
+PROCEDURE Head*(major, n: INTEGER): BYTES;
+VAR least, pick, width: INTEGER;
+BEGIN
+  (* The widths are 0, 1, 2, 4 and 8. Those from least on hold n. *)
+  IF (n >= 0) & (n < 24) THEN least := 0 ELSIF (n >= 0) & (n < 256) THEN least := 1 ELSIF (n >= 0) & (n < 65536) THEN least := 2
+  ELSIF (n >= 0) & (n < 100000000H) THEN least := 3 ELSE least := 4 END;
+  pick := least + Below(5 - least); width := 0;
+  IF pick > 0 THEN width := LSL(1, pick - 1) END
+RETURN T.Head(major, n, width)
+END Head;
+
+PROCEDURE Spell*(v: INTEGER): BYTES;
+VAR out, data: BYTES; kind, m, i, k, count, last: INTEGER; part: ARRAY 64 OF BYTES; cut: ARRAY 256 OF INTEGER; at: ARRAY 5 OF INTEGER;
+BEGIN
+  kind := T.node[v].kind; data := T.node[v].data;
+  IF kind = T.Raw THEN out := data
+  ELSIF kind <= T.Negative THEN out := Head(kind, T.node[v].n)
+  ELSIF kind = T.Tag THEN out := Head(kind, T.node[v].n); out := out + Spell(T.node[v].first)
+  ELSIF kind <= T.Characters THEN
+    IF Chance() < 0.6 THEN out := Head(kind, LEN(data)) + data
+    ELSE
+      (* Up to three cuts, in a text between its characters only. *)
+      FOR i := 0 TO LEN(data) DO
+        IF (kind = T.Bytes) OR (i = LEN(data)) OR (data[i] DIV 64 # 2) THEN cut[count] := i; INC(count) END
+      END;
+      last := Below(4);
+      FOR i := 1 TO last DO
+        m := cut[Below(count)]; k := i;
+        WHILE (k > 1) & (at[k - 1] > m) DO at[k] := at[k - 1]; DEC(k) END;
+        at[k] := m
+      END;
+      at[last + 1] := LEN(data); out := Parts.One(32 * kind + 31);
+      FOR i := 0 TO last DO
+        out := out + Head(kind, at[i + 1] - at[i]); out := out + Parts.Of(data, at[i], at[i + 1] - at[i])
+      END;
+      out := out + Parts.One(255)
+    END
+  ELSE
+    m := T.node[v].first;
+    WHILE m # T.None DO
+      part[count] := Spell(m); m := T.node[m].next;
+      IF kind = T.Map THEN part[count] := part[count] + Spell(m); m := T.node[m].next END;
+      INC(count)
+    END;
+    IF kind = T.Map THEN
+      FOR i := count - 1 TO 1 BY -1 DO k := Below(i + 1); out := part[i]; part[i] := part[k]; part[k] := out END
+    END;
+    data := BYTES(""::bytes); FOR i := 0 TO count - 1 DO data := data + part[i] END;
+    IF Chance() < 0.6 THEN out := Head(kind, count) + data ELSE out := Parts.One(32 * kind + 31) + data + Parts.One(255) END
+  END
+RETURN out
+END Spell;
+
+(* ---- Any value ---- *)
+
+(* A number without a sign that needs a wide head, or just does not. *)
+PROCEDURE Edge(i: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  CASE i OF
+    0: n := 0 | 1: n := 23 | 2: n := 24 | 3: n := 255 | 4: n := 256 | 5: n := 65535 | 6: n := 65536 | 7: n := 100000000H
+  | 8: n := 7FFFFFFFFFFFFFFFH | 9: n := Top | 10: n := -1
+  END
+RETURN n
+END Edge;
+
+PROCEDURE Unsigned*(n: INTEGER): INTEGER;
+VAR none: BYTES;
+RETURN T.New(T.Unsigned, n, none)
+END Unsigned;
+
+PROCEDURE Anything*(depth: INTEGER): INTEGER;
+VAR kind, made, i, k, count, label: INTEGER; none: BYTES;
+BEGIN
+  IF depth < 4 THEN kind := Below(9) ELSE kind := Below(6) END;
+  CASE kind OF
+    0: made := Unsigned(Edge(Below(11)))
+  | 1: i := Below(5); IF i >= 3 THEN i := i + 5 + ORD(i = 4) END; made := T.New(T.Negative, Edge(i), none)
+  | 2: made := T.String(SomeBytes(30))
+  | 3: made := T.New(T.Characters, 0, SomeText(12))
+  | 4:
+    CASE Below(7) OF
+      0: made := T.Ready(T.Written("true")) | 1: made := T.Ready(T.Written("false")) | 2: made := T.Ready(T.Written("null"))
+    | 3: made := T.Ready(T.Written("hf7")) | 4: made := T.Ready(T.Written("he5")) | 5: made := T.Ready(T.Written("hf8ff"))
+    | 6: made := T.Ready(T.Written("hf820"))
+    END
+  | 5:
+    CASE Below(4) OF
+      0: made := T.Ready(T.Written("hf93c00")) | 1: made := T.Ready(T.Written("hfa00000000"))
+    | 2: made := T.Ready(T.Written("hfb0000000000000000")) | 3: made := T.Ready(T.Written("hf97e01"))
+    END
+  | 6: made := T.Group(T.List); count := Below(4); FOR i := 1 TO count DO T.Put(made, Anything(depth + 1)) END
+  | 7:
+    made := T.Group(T.Map); count := Below(4);
+    FOR i := 0 TO count - 1 DO
+      k := Below(3);
+      IF k = 0 THEN label := T.Number(i) ELSIF k = 1 THEN label := T.Number(-1 - i) ELSE label := T.New(T.Characters, 0, BYTES("k"::bytes) + Parts.One(48 + i)) END;
+      T.Put(made, label); T.Put(made, Anything(depth + 1))
+    END
+  | 8:
+    CASE Below(8) OF
+      0: k := 0 | 1: k := 1 | 2: k := 2 | 3: k := 3 | 4: k := 24 | 5: k := 55799 | 6: k := LSL(1, 40) | 7: k := -1
+    END;
+    made := T.New(T.Tag, k, none); T.Put(made, Anything(depth + 1))
+  END
+RETURN made
+END Anything;
+
+BEGIN Twister.Seed(random, Seed)
+END Loose.

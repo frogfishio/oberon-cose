@@ -1,0 +1,82 @@
+MODULE AtRandom;
+(* The seeded cases: legal messages in any encoding, then the same with damage. *)
+IMPORT T := Tree, M := Model, C := Checks, L := Loose, Parts;
+
+TYPE Sent = RECORD message, associated, payload: BYTES; apart: BOOLEAN END;
+
+(* A legal message in any encoding. Its headers are in both maps, wherever they may be. *)
+PROCEDURE Legal(k: INTEGER; VAR m: Sent);
+VAR map: ARRAY 2 OF INTEGER; label: ARRAY 14 OF INTEGER; known: ARRAY 4 OF INTEGER;
+  content, format, i, j, value, count, critical, iv, partial: INTEGER; none, text, id, protected, signature: BYTES;
+
+  PROCEDURE Has(name: INTEGER): BOOLEAN;
+  RETURN (T.Find(map[0], name) # T.None) OR (T.Find(map[1], name) # T.None)
+  END Has;
+
+BEGIN
+  T.Reset; map[0] := T.Group(T.Map); map[1] := T.Group(T.Map); T.Set(map[0], T.Number(1), T.Number(C.key[k].algorithm));
+  text := L.SomeText(20); format := L.Below(65536);
+  IF L.Below(2) = 0 THEN content := T.New(T.Characters, 0, text) ELSE content := T.Number(format) END;
+  id := L.SomeBytes(12);
+  i := L.Below(3); IF i < 2 THEN T.Set(map[i], T.Number(3), content) END;
+  i := L.Below(3); IF i < 2 THEN T.Set(map[i], T.Number(4), T.String(id)) END;
+  label[0] := T.Number(5); label[1] := T.Number(6); label[2] := T.Number(7); label[3] := T.Number(15); label[4] := T.Number(33); label[5] := T.Number(1000);
+  label[6] := T.Number(-1); label[7] := T.Number(-70000); label[8] := L.Unsigned(LSL(1, 63)); label[9] := T.New(T.Negative, -1, none);
+  label[10] := T.Words("x"); label[11] := T.Words("long label"); label[12] := T.Words(""); label[13] := T.New(T.Characters, 0, Parts.Hex("e282ac"::bytes));
+  iv := label[0]; partial := label[1];
+  FOR i := 13 TO 1 BY -1 DO j := L.Below(i + 1); value := label[i]; label[i] := label[j]; label[j] := value END;
+  count := L.Below(5);
+  (* IV and Partial IV may not both be there, so the later one is left out. *)
+  FOR i := 0 TO count - 1 DO
+    value := L.Anything(0); j := L.Below(2);
+    IF (label[i] = iv) & Has(partial) OR (label[i] = partial) & Has(iv) THEN (* left out *) ELSE T.Set(map[j], label[i], value) END
+  END;
+  IF L.Chance() < 0.3 THEN
+    count := 1; known[0] := 1;
+    FOR i := 3 TO 4 DO IF T.Find(map[0], T.Number(i)) # T.None THEN known[count] := i; INC(count) END END;
+    known[count] := 2; INC(count);
+    critical := T.Group(T.List); j := 1 + L.Below(3);
+    FOR i := 1 TO j DO T.Put(critical, T.Number(known[FLOOR(L.Chance() * FLT(count))])) END;
+    T.Set(map[0], T.Number(2), critical)
+  END;
+  protected := L.Spell(map[0]);
+  m.payload := L.SomeBytes(60); m.associated := L.SomeBytes(30); IF L.Below(2) = 0 THEN m.associated := none END;
+  m.apart := L.Chance() >= 0.7;
+  signature := C.Signature(k, protected, m.associated, m.payload);
+  value := T.Group(T.List); T.Put(value, T.String(protected)); T.Put(value, map[1]);
+  IF m.apart THEN T.Put(value, T.Ready(T.Written("null"))) ELSE T.Put(value, T.String(m.payload)) END;
+  T.Put(value, T.String(signature)); m.message := L.Spell(value);
+  IF L.Chance() < 0.6 THEN m.message := L.Head(T.Tag, C.key[k].kind) + m.message END;
+  IF ~m.apart THEN m.payload := none END
+END Legal;
+
+PROCEDURE Damage(message: BYTES): BYTES;
+VAR data, heads: BYTES; count, i, at, how: INTEGER;
+BEGIN
+  heads := Parts.Hex("1f3f5f7f9fbfdfff1b5b9bbbd2d1a080f640"::bytes); data := message;
+  count := L.Below(5) - 1; IF count < 1 THEN count := 1 END;          (* 1, 1, 1, 2 or 3 *)
+  FOR i := 1 TO count DO
+    at := L.Below(LEN(data)); how := L.Below(5);
+    IF how = 0 THEN data := Parts.Of(data, 0, at) + Parts.One(L.Below(256)) + Parts.From(data, at + 1)
+    ELSIF how = 1 THEN data := Parts.Changed(data, at, LSL(1, L.Below(8)))
+    ELSIF how = 2 THEN data := Parts.Of(data, 0, at) + Parts.From(data, at + 1 + L.Below(3))
+    ELSIF how = 3 THEN data := Parts.Of(data, 0, at) + L.Noise(1 + L.Below(3)) + Parts.From(data, at)
+    ELSE data := Parts.Of(data, 0, at) + Parts.Of(heads, L.Below(18), 1) + Parts.From(data, at + 1) END;
+    IF LEN(data) = 0 THEN data := Parts.One(0) END
+  END
+RETURN data
+END Damage;
+
+PROCEDURE Write*;
+VAR i, k: INTEGER; m: Sent;
+BEGIN
+  FOR i := 1 TO 200 DO
+    k := L.Below(7); IF k > 0 THEN k := k - 1; IF k > C.Mac THEN k := C.Mac END END;      (* 0, 0, 1, 2, 3, 3 or 3 *)
+    Legal(k, m); C.Verify(k, m.message, m.associated, m.apart, m.payload, M.Ok, TRUE)
+  END;
+  FOR i := 1 TO 700 DO
+    k := L.Below(4); IF k > 0 THEN k := C.Mac END;
+    Legal(k, m); C.Verify(k, Damage(m.message), m.associated, m.apart, m.payload, C.None, FALSE)
+  END
+END Write;
+END AtRandom.

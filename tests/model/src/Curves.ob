@@ -1,0 +1,307 @@
+MODULE Curves;
+(* Ed25519 from RFC 8032 and ECDSA from FIPS 186, in their textbook forms. Keys and
+   signatures are bytes as COSE has them. ECDSA takes its random number from the key and
+   the message, so that the cases stay the same. *)
+IMPORT N := Numbers, H := Hashes, Parts;
+
+CONST P256* = 0; P384* = 1;
+
+TYPE
+  Point = RECORD x, y, z: N.Number END;
+  Curve = RECORD p, n: N.Modulus; b: N.Number; base: Point; size: INTEGER END;
+
+VAR
+  p, l: N.Modulus; d, half: N.Number; base: Point;        (* Ed25519 *)
+  curve: ARRAY 2 OF Curve;
+
+(* ---- Ed25519: x/z and y/z are the coordinates ---- *)
+
+PROCEDURE EdAdd(a, b: Point; VAR sum: Point);
+VAR zz, bb, xx, yy, e, f, g, s, t: N.Number;
+BEGIN
+  N.Multiply(a.z, b.z, p, zz); N.Multiply(zz, zz, p, bb);
+  N.Multiply(a.x, b.x, p, xx); N.Multiply(a.y, b.y, p, yy);
+  N.Multiply(xx, yy, p, e); N.Multiply(e, d, p, e);
+  N.Subtract(bb, e, p, f); N.Add(bb, e, p, g);
+  N.Add(a.x, a.y, p, s); N.Add(b.x, b.y, p, t); N.Multiply(s, t, p, s);
+  N.Subtract(s, xx, p, s); N.Subtract(s, yy, p, s);
+  N.Multiply(zz, f, p, t); N.Multiply(t, s, p, sum.x);
+  N.Add(yy, xx, p, s); N.Multiply(zz, g, p, t); N.Multiply(t, s, p, sum.y);
+  N.Multiply(f, g, p, sum.z)
+END EdAdd;
+
+PROCEDURE EdMultiply(k: N.Number; point: Point; VAR product: Point);
+VAR q: Point; i: INTEGER; zero: N.Number;
+BEGIN
+  q.x := zero; q.y := p.one; q.z := p.one;
+  FOR i := 255 TO 0 BY -1 DO EdAdd(q, q, q); IF N.Bit(k, i) THEN EdAdd(q, point, q) END END;
+  product := q
+END EdMultiply;
+
+PROCEDURE EdPack(q: Point): BYTES;
+VAR z, x, y: N.Number; data: BYTES;
+BEGIN
+  N.Invert(q.z, p, z);
+  N.Multiply(q.x, z, p, x); N.Leave(x, p, x);
+  N.Multiply(q.y, z, p, y); N.Leave(y, p, y);
+  data := Parts.Reversed(N.Store(y, 32));
+  IF N.Bit(x, 0) THEN data := Parts.Changed(data, 31, 128) END
+RETURN data
+END EdPack;
+
+PROCEDURE EdUnpack(data: BYTES; VAR q: Point): BOOLEAN;
+VAR y, yy, x, u, v, root, exponent, three, zero: N.Number; sign, ok: BOOLEAN; i: INTEGER; plain: BYTES;
+BEGIN
+  sign := data[31] >= 128; plain := data;
+  IF sign THEN plain := Parts.Changed(data, 31, 128) END;
+  N.Load(Parts.Reversed(plain), y); ok := N.Compare(y, p.m) < 0;
+  IF ok THEN
+    N.Enter(y, p, y); N.Multiply(y, y, p, yy);
+    N.Subtract(yy, p.one, p, u); N.Multiply(yy, d, p, v); N.Add(v, p.one, p, v);
+    N.Invert(v, p, v); N.Multiply(u, v, p, u);             (* the square of x *)
+    (* x = u to the (p + 3) / 8th, perhaps times the root of -1 *)
+    exponent := p.m; N.Small(3, three); N.Raise(exponent, three);
+    FOR i := 0 TO LEN(exponent) - 1 DO
+      exponent[i] := exponent[i] DIV 8;
+      IF i < LEN(exponent) - 1 THEN INC(exponent[i], exponent[i + 1] MOD 8 * 2000000H) END
+    END;
+    N.Power(u, exponent, p, x);
+    N.Multiply(x, x, p, root);
+    IF N.Compare(root, u) # 0 THEN N.Multiply(x, half, p, x); N.Multiply(x, x, p, root) END;
+    ok := (N.Compare(root, u) = 0) & ~(N.IsZero(x) & sign);
+    N.Leave(x, p, root);
+    IF N.Bit(root, 0) # sign THEN N.Subtract(zero, x, p, x) END;
+    q.x := x; q.y := y; q.z := p.one
+  END
+RETURN ok
+END EdUnpack;
+
+PROCEDURE EdSecret(seed: BYTES; VAR a: N.Number; VAR prefix: BYTES);
+VAR h: ARRAY 64 OF BYTE;
+BEGIN
+  h := H.Sha512(seed);
+  h[0] := h[0] DIV 8 * 8; h[31] := h[31] MOD 64 + 64;
+  N.Load(Parts.Reversed(Parts.Of(BYTES(h), 0, 32)), a); prefix := Parts.From(BYTES(h), 32)
+END EdSecret;
+
+PROCEDURE EdPublic*(seed: BYTES): BYTES;
+VAR a: N.Number; prefix: BYTES; q: Point;
+BEGIN EdSecret(seed, a, prefix); EdMultiply(a, base, q)
+RETURN EdPack(q)
+END EdPublic;
+
+PROCEDURE EdHash(data: BYTES; VAR k: N.Number);
+BEGIN N.Reduce(Parts.Reversed(H.Sha512(data)), l.m, k)
+END EdHash;
+
+PROCEDURE EdSign*(seed, public, message: BYTES): BYTES;
+VAR a, r, k: N.Number; prefix, first: BYTES; q: Point;
+BEGIN
+  EdSecret(seed, a, prefix); EdHash(prefix + message, r);
+  EdMultiply(r, base, q); first := EdPack(q);
+  EdHash(first + public + message, k);
+  N.Enter(k, l, k); N.Reduce(N.Store(a, 32), l.m, a); N.Multiply(k, a, l, k);
+  N.Add(r, k, l, r)
+RETURN first + Parts.Reversed(N.Store(r, 32))
+END EdSign;
+
+PROCEDURE EdVerify*(public, message, signature: BYTES): BOOLEAN;
+VAR s, k, zero: N.Number; a, left, right: Point; ok: BOOLEAN;
+BEGIN
+  ok := LEN(signature) = 64;
+  IF ok THEN
+    N.Load(Parts.Reversed(Parts.From(signature, 32)), s);
+    ok := EdUnpack(public, a) & (N.Compare(s, l.m) < 0)
+  END;
+  IF ok THEN
+    EdHash(Parts.Of(signature, 0, 32) + public + message, k);
+    N.Subtract(zero, a.x, p, a.x);
+    EdMultiply(s, base, left); EdMultiply(k, a, right); EdAdd(left, right, left);
+    ok := EdPack(left) = Parts.Of(signature, 0, 32)
+  END
+RETURN ok
+END EdVerify;
+
+(* Is this the key of a point whose order is not 1, 2, 4 or 8? *)
+PROCEDURE EdGood*(public: BYTES): BOOLEAN;
+VAR q: Point; eight: N.Number; ok: BOOLEAN;
+BEGIN
+  ok := EdUnpack(public, q);
+  IF ok THEN N.Small(8, eight); EdMultiply(eight, q, q); ok := EdPack(q) # Parts.One(1) + Parts.Zeros(31) END
+RETURN ok
+END EdGood;
+
+(* ---- y² = x³ - 3x + b: x/z² and y/z³ are the coordinates, and z = 0 the point at infinity ---- *)
+
+PROCEDURE Double(c: Curve; a: Point; VAR q: Point);
+VAR delta, gamma, beta, alpha, s, t: N.Number; r: Point;
+BEGIN
+  N.Multiply(a.z, a.z, c.p, delta); N.Multiply(a.y, a.y, c.p, gamma); N.Multiply(a.x, gamma, c.p, beta);
+  N.Subtract(a.x, delta, c.p, s); N.Add(a.x, delta, c.p, t); N.Multiply(s, t, c.p, s);
+  N.Add(s, s, c.p, alpha); N.Add(alpha, s, c.p, alpha);
+  N.Add(beta, beta, c.p, beta); N.Add(beta, beta, c.p, beta);          (* 4 beta *)
+  N.Multiply(alpha, alpha, c.p, r.x); N.Subtract(r.x, beta, c.p, r.x); N.Subtract(r.x, beta, c.p, r.x);
+  N.Multiply(a.y, a.z, c.p, r.z); N.Add(r.z, r.z, c.p, r.z);
+  N.Multiply(gamma, gamma, c.p, t); N.Add(t, t, c.p, t); N.Add(t, t, c.p, t); N.Add(t, t, c.p, t);
+  N.Subtract(beta, r.x, c.p, s); N.Multiply(alpha, s, c.p, s); N.Subtract(s, t, c.p, r.y);
+  q := r
+END Double;
+
+PROCEDURE Add(c: Curve; a, b: Point; VAR q: Point);
+VAR aa, bb, u, v, s, t, h, hh: N.Number; r: Point;
+BEGIN
+  IF N.IsZero(a.z) THEN q := b
+  ELSIF N.IsZero(b.z) THEN q := a
+  ELSE
+    N.Multiply(a.z, a.z, c.p, aa); N.Multiply(b.z, b.z, c.p, bb);
+    N.Multiply(a.x, bb, c.p, u); N.Multiply(b.x, aa, c.p, v);
+    N.Multiply(a.y, b.z, c.p, s); N.Multiply(s, bb, c.p, s);
+    N.Multiply(b.y, a.z, c.p, t); N.Multiply(t, aa, c.p, t);
+    N.Subtract(v, u, c.p, h); N.Subtract(t, s, c.p, t);
+    IF ~N.IsZero(h) THEN
+      N.Multiply(a.z, b.z, c.p, r.z); N.Multiply(r.z, h, c.p, r.z);
+      N.Multiply(h, h, c.p, hh); N.Multiply(h, hh, c.p, h); N.Multiply(u, hh, c.p, u);
+      N.Multiply(t, t, c.p, r.x); N.Subtract(r.x, h, c.p, r.x); N.Subtract(r.x, u, c.p, r.x); N.Subtract(r.x, u, c.p, r.x);
+      N.Subtract(u, r.x, c.p, v); N.Multiply(t, v, c.p, v); N.Multiply(s, h, c.p, s); N.Subtract(v, s, c.p, r.y);
+      q := r
+    ELSIF N.IsZero(t) THEN Double(c, a, q)
+    ELSE q := r END
+  END
+END Add;
+
+PROCEDURE Multiply(c: Curve; k: N.Number; point: Point; VAR product: Point);
+VAR q: Point; i: INTEGER;
+BEGIN
+  FOR i := 8 * c.size - 1 TO 0 BY -1 DO Double(c, q, q); IF N.Bit(k, i) THEN Add(c, q, point, q) END END;
+  product := q
+END Multiply;
+
+(* The coordinates, as plain numbers. *)
+PROCEDURE Flat(c: Curve; q: Point; VAR x, y: N.Number);
+VAR z, zz: N.Number;
+BEGIN
+  N.Invert(q.z, c.p, z); N.Multiply(z, z, c.p, zz);
+  N.Multiply(q.x, zz, c.p, x); N.Leave(x, c.p, x);
+  N.Multiply(zz, z, c.p, zz); N.Multiply(q.y, zz, c.p, y); N.Leave(y, c.p, y)
+END Flat;
+
+PROCEDURE Size*(which: INTEGER): INTEGER;
+RETURN curve[which].size
+END Size;
+
+(* Both coordinates, one after the other. *)
+PROCEDURE Public*(which: INTEGER; secret: BYTES): BYTES;
+VAR k, x, y: N.Number; q: Point;
+BEGIN
+  N.Load(secret, k); Multiply(curve[which], k, curve[which].base, q); Flat(curve[which], q, x, y)
+RETURN N.Store(x, curve[which].size) + N.Store(y, curve[which].size)
+END Public;
+
+PROCEDURE Read(c: Curve; public: BYTES; VAR q: Point): BOOLEAN;
+VAR ok: BOOLEAN; left, right, t: N.Number;
+BEGIN
+  N.Load(Parts.Of(public, 0, c.size), q.x); N.Load(Parts.From(public, c.size), q.y); q.z := c.p.one;
+  ok := (N.Compare(q.x, c.p.m) < 0) & (N.Compare(q.y, c.p.m) < 0);
+  IF ok THEN
+    N.Enter(q.x, c.p, q.x); N.Enter(q.y, c.p, q.y);
+    N.Multiply(q.y, q.y, c.p, left);
+    N.Multiply(q.x, q.x, c.p, right); N.Multiply(right, q.x, c.p, right);
+    N.Add(q.x, q.x, c.p, t); N.Add(t, q.x, c.p, t); N.Subtract(right, t, c.p, right); N.Add(right, c.b, c.p, right);
+    ok := N.Compare(left, right) = 0
+  END
+RETURN ok
+END Read;
+
+PROCEDURE OnCurve*(which: INTEGER; public: BYTES): BOOLEAN;
+VAR q: Point;
+RETURN Read(curve[which], public, q)
+END OnCurve;
+
+(* The point (x, -y). *)
+PROCEDURE Opposite*(which: INTEGER; public: BYTES): BYTES;
+VAR y, z: N.Number; size: INTEGER;
+BEGIN
+  size := curve[which].size;
+  N.Load(Parts.From(public, size), y); z := curve[which].p.m; N.Lower(z, y)
+RETURN Parts.Of(public, 0, size) + N.Store(z, size)
+END Opposite;
+
+PROCEDURE Digest(which: INTEGER; message: BYTES): BYTES;
+VAR data: BYTES;
+BEGIN IF which = P256 THEN data := H.Sha256(message) ELSE data := H.Sha384(message) END
+RETURN data
+END Digest;
+
+PROCEDURE Sign*(which: INTEGER; secret, message: BYTES): BYTES;
+VAR e, k, r, s, y, one, most: N.Number; q: Point; size: INTEGER;
+BEGIN
+  size := curve[which].size; N.Small(1, one);
+  most := curve[which].n.m; N.Lower(most, one);
+  N.Reduce(H.Sha512(Parts.Zeros(48 - LEN(secret)) + secret + message), most, k); N.Raise(k, one);
+  Multiply(curve[which], k, curve[which].base, q); Flat(curve[which], q, r, y);
+  N.Reduce(N.Store(r, size), curve[which].n.m, r);
+  N.Reduce(Digest(which, message), curve[which].n.m, e);
+  N.Load(secret, s); N.Enter(s, curve[which].n, s); N.Multiply(s, r, curve[which].n, s); N.Add(s, e, curve[which].n, s);
+  N.Enter(k, curve[which].n, k); N.Invert(k, curve[which].n, k); N.Multiply(s, k, curve[which].n, s)
+RETURN N.Store(r, size) + N.Store(s, size)
+END Sign;
+
+PROCEDURE Verify*(which: INTEGER; public, message, signature: BYTES): BOOLEAN;
+VAR r, s, e, x, y: N.Number; q, left, right: Point; ok: BOOLEAN; size: INTEGER;
+BEGIN
+  size := curve[which].size; ok := LEN(signature) = 2 * size;
+  IF ok THEN
+    N.Load(Parts.Of(signature, 0, size), r); N.Load(Parts.From(signature, size), s);
+    ok := ~N.IsZero(r) & ~N.IsZero(s) & (N.Compare(r, curve[which].n.m) < 0) & (N.Compare(s, curve[which].n.m) < 0)
+          & Read(curve[which], public, q)
+  END;
+  IF ok THEN
+    N.Reduce(Digest(which, message), curve[which].n.m, e);
+    N.Enter(s, curve[which].n, s); N.Invert(s, curve[which].n, s);
+    N.Multiply(e, s, curve[which].n, e); N.Multiply(r, s, curve[which].n, s);
+    Multiply(curve[which], e, curve[which].base, left); Multiply(curve[which], s, q, right);
+    Add(curve[which], left, right, left); ok := ~N.IsZero(left.z);
+    IF ok THEN
+      Flat(curve[which], left, x, y); N.Reduce(N.Store(x, size), curve[which].n.m, x); ok := N.Compare(x, r) = 0
+    END
+  END
+RETURN ok
+END Verify;
+
+PROCEDURE Define(which, size: INTEGER; prime, b, order, x, y: BYTES);
+BEGIN
+  curve[which].size := size; N.Prepare(prime, curve[which].p); N.Prepare(order, curve[which].n);
+  N.Load(b, curve[which].b); N.Enter(curve[which].b, curve[which].p, curve[which].b);
+  ASSERT(Read(curve[which], x + y, curve[which].base))
+END Define;
+
+PROCEDURE DefineEdwards;
+VAR a, b, e: N.Number;
+BEGIN
+  N.Prepare(Parts.Hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"::bytes), p);
+  N.Prepare(Parts.Hex("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"::bytes), l);
+  (* d = -121665 / 121666 *)
+  N.Small(121665, a); N.Enter(a, p, a); N.Small(0, b); N.Subtract(b, a, p, a);
+  N.Small(121666, b); N.Enter(b, p, b); N.Invert(b, p, b); N.Multiply(a, b, p, d);
+  (* A root of -1: 2 to the (p - 1) / 4th. *)
+  N.Load(Parts.Hex("1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb"::bytes), e);
+  N.Small(2, a); N.Enter(a, p, a); N.Power(a, e, p, half);
+  (* The base point has y = 4 / 5 and an even x. *)
+  N.Small(5, b); N.Enter(b, p, b); N.Invert(b, p, b);
+  N.Small(4, a); N.Enter(a, p, a); N.Multiply(a, b, p, a); N.Leave(a, p, a);
+  ASSERT(EdUnpack(Parts.Reversed(N.Store(a, 32)), base))
+END DefineEdwards;
+
+BEGIN
+  DefineEdwards;
+  Define(P256, 32, Parts.Hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"::bytes),
+    Parts.Hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"::bytes),
+    Parts.Hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"::bytes),
+    Parts.Hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"::bytes),
+    Parts.Hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"::bytes));
+  Define(P384, 48, Parts.Hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"::bytes),
+    Parts.Hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"::bytes),
+    Parts.Hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"::bytes),
+    Parts.Hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"::bytes),
+    Parts.Hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"::bytes))
+END Curves.

@@ -1,0 +1,16 @@
+[package]
+name = "@oberon/cose"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Signed messages in the COSE format (RFC 9052 and 9053): Ed25519, ECDSA verification and HMAC, with COSE public keys."
+keywords = ["oberon", "oberon-07z", "cose", "cbor", "signature", "ed25519", "ecdsa", "hmac"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/cbor" = "^1.0.1"
+"@oberon/crypto" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

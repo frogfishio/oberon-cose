@@ -1,0 +1,163 @@
+MODULE Numbers;
+(* Whole numbers below 2 to the 390th, and arithmetic modulo an odd number of up to 384
+   bits by Montgomery's method. A number "inside" a modulus is held times R = 2 to the 420th.
+   The time depends on the values: this is for tests only. *)
+IMPORT Parts;
+
+CONST Limbs = 15; Base = 10000000H;     (* 28 bits to a limb, least significant first *)
+
+TYPE
+  Number* = ARRAY Limbs OF INTEGER;
+  Modulus* = RECORD m*, one*: Number; square: Number; inverse: INTEGER END;
+
+PROCEDURE Compare*(a, b: Number): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := Limbs - 1;
+  WHILE (i > 0) & (a[i] = b[i]) DO DEC(i) END
+RETURN a[i] - b[i]
+END Compare;
+
+PROCEDURE IsZero*(a: Number): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  WHILE (i < Limbs) & (a[i] = 0) DO INC(i) END
+RETURN i = Limbs
+END IsZero;
+
+(* a := a - b, which must not be negative. *)
+PROCEDURE Lower*(VAR a: Number; b: Number);
+VAR i, carry: INTEGER;
+BEGIN
+  FOR i := 0 TO Limbs - 1 DO carry := carry + a[i] - b[i]; a[i] := carry MOD Base; carry := carry DIV Base END;
+  ASSERT(carry = 0)
+END Lower;
+
+(* a := a + b *)
+PROCEDURE Raise*(VAR a: Number; b: Number);
+VAR i, carry: INTEGER;
+BEGIN
+  FOR i := 0 TO Limbs - 1 DO carry := carry + a[i] + b[i]; a[i] := carry MOD Base; carry := carry DIV Base END;
+  ASSERT(carry = 0)
+END Raise;
+
+PROCEDURE Small*(value: INTEGER; VAR x: Number);
+VAR zero: Number;
+BEGIN x := zero; x[0] := value
+END Small;
+
+PROCEDURE Bit*(a: Number; i: INTEGER): BOOLEAN;
+RETURN ODD(ASR(a[i DIV 28], i MOD 28))
+END Bit;
+
+(* The bytes as a number, most significant first, MOD m if m is not zero. *)
+PROCEDURE Reduce*(data: BYTES; m: Number; VAR x: Number);
+VAR i, k: INTEGER; low, one: Number; whole: BOOLEAN;
+BEGIN
+  Small(0, low); Small(1, one); whole := IsZero(m);
+  FOR i := 0 TO LEN(data) - 1 DO
+    FOR k := 7 TO 0 BY -1 DO
+      Raise(low, low);
+      IF ODD(ASR(data[i], k)) THEN Raise(low, one) END;
+      IF ~whole & (Compare(low, m) >= 0) THEN Lower(low, m) END
+    END
+  END;
+  x := low
+END Reduce;
+
+PROCEDURE Load*(data: BYTES; VAR x: Number);
+VAR none: Number;
+BEGIN Reduce(data, none, x)
+END Load;
+
+PROCEDURE Store*(x: Number; size: INTEGER): BYTES;
+VAR data: BYTES; i, k, value: INTEGER;
+BEGIN
+  FOR i := 0 TO size - 1 DO
+    value := 0;
+    FOR k := 7 TO 0 BY -1 DO value := 2 * value + ORD(Bit(x, 8 * i + k)) END;
+    data := Parts.One(value) + data
+  END
+RETURN data
+END Store;
+
+(* ---- Inside a modulus ---- *)
+
+PROCEDURE Add*(a, b: Number; m: Modulus; VAR x: Number);
+VAR sum: Number;
+BEGIN
+  sum := a; Raise(sum, b);
+  IF Compare(sum, m.m) >= 0 THEN Lower(sum, m.m) END;
+  x := sum
+END Add;
+
+PROCEDURE Subtract*(a, b: Number; m: Modulus; VAR x: Number);
+VAR rest: Number;
+BEGIN
+  rest := a;
+  IF Compare(a, b) < 0 THEN Raise(rest, m.m) END;
+  Lower(rest, b); x := rest
+END Subtract;
+
+(* x := a * b / R *)
+PROCEDURE Multiply*(a, b: Number; m: Modulus; VAR x: Number);
+VAR t: Number; i, j, top, sum, carry, q, factor: INTEGER;
+BEGIN
+  FOR i := 0 TO Limbs - 1 DO
+    factor := b[i];
+    sum := t[0] + a[0] * factor; q := sum MOD Base * m.inverse MOD Base;
+    carry := (sum + q * m.m[0]) DIV Base;
+    FOR j := 1 TO Limbs - 1 DO
+      sum := t[j] + a[j] * factor + q * m.m[j] + carry;
+      t[j - 1] := sum MOD Base; carry := sum DIV Base
+    END;
+    sum := top + carry; t[Limbs - 1] := sum MOD Base; top := sum DIV Base
+  END;
+  ASSERT(top = 0);
+  IF Compare(t, m.m) >= 0 THEN Lower(t, m.m) END;
+  x := t
+END Multiply;
+
+PROCEDURE Enter*(a: Number; m: Modulus; VAR x: Number);
+BEGIN Multiply(a, m.square, m, x)
+END Enter;
+
+PROCEDURE Leave*(a: Number; m: Modulus; VAR x: Number);
+VAR one: Number;
+BEGIN Small(1, one); Multiply(a, one, m, x)
+END Leave;
+
+(* a is inside m, the exponent is a plain number. *)
+PROCEDURE Power*(a, exponent: Number; m: Modulus; VAR x: Number);
+VAR y: Number; i: INTEGER;
+BEGIN
+  y := m.one;
+  FOR i := 28 * Limbs - 1 TO 0 BY -1 DO
+    Multiply(y, y, m, y);
+    IF Bit(exponent, i) THEN Multiply(y, a, m, y) END
+  END;
+  x := y
+END Power;
+
+(* 1 / a for a prime modulus, by Fermat's theorem. The inverse of 0 is 0. *)
+PROCEDURE Invert*(a: Number; m: Modulus; VAR x: Number);
+VAR exponent, two: Number;
+BEGIN
+  exponent := m.m; Small(2, two); Lower(exponent, two); Power(a, exponent, m, x)
+END Invert;
+
+PROCEDURE Prepare*(data: BYTES; VAR m: Modulus);
+VAR i: INTEGER; x: Number;
+BEGIN
+  Load(data, m.m); ASSERT(ODD(m.m[0]));
+  m.inverse := 1;
+  FOR i := 1 TO 5 DO m.inverse := m.inverse * ((2 - m.m[0] * m.inverse MOD Base) MOD Base) MOD Base END;
+  m.inverse := (-m.inverse) MOD Base;
+  Small(1, x);
+  FOR i := 1 TO 2 * 28 * Limbs DO
+    Add(x, x, m, x);
+    IF i = 28 * Limbs THEN m.one := x END
+  END;
+  m.square := x
+END Prepare;
+END Numbers.
