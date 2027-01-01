@@ -1,0 +1,287 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* What the library has to do with each kind of case in Cases. Every output is
+   written between guard bytes, and every refusal has to leave outputs alone. *)
+MODULE Expect;
+IMPORT Bytes, CBOR, COSE, Check;
+
+CONST
+  (* Profiles: the deterministic one, any order of labels, any length of heads,
+     shorter labels first, and no unprotected headers. *)
+  Canonical* = 0; Strict* = 1; Loose* = 2; LengthFirst* = 3; Bare* = 4;
+  (* Content types of a profile: none, a media type, and two numbers. *)
+  NoContent* = 0; Media* = 1; Zero* = 2; Big* = 3;
+
+  Space = 74000;      (* the longest message here and its guards *)
+
+TYPE
+  Gather = RECORD (COSE.Sink) used, parts: INTEGER END;
+
+VAR
+  message, wanted, protected, unprotected, external, payload, sig: Check.Data;
+  out, long: ARRAY Space OF BYTE;
+  scratch: ARRAY 640 OF BYTE;
+
+(* The numbered profile, for EdDSA. *)
+PROCEDURE Choose*(which: INTEGER; VAR p: COSE.Profile);
+BEGIN
+  COSE.Defaults(p, COSE.EdDSA, COSE.Ed25519Bytes);
+  IF which = Strict THEN p.limits.policy := {CBOR.Strict, CBOR.Floats, CBOR.Simples}
+  ELSIF which = Loose THEN p.limits.policy := {}
+  ELSIF which = LengthFirst THEN INCL(p.limits.policy, CBOR.LengthFirst)
+  ELSIF which = Bare THEN p.bare := TRUE
+  END
+END Choose;
+
+(* A result that no message has, and whether it is still there. *)
+PROCEDURE Mark*(VAR item: COSE.Sign1);
+BEGIN
+  item.protected.start := -11; item.protected.count := -12;
+  item.unprotected.start := -21; item.unprotected.count := -22;
+  item.payload.start := -31; item.payload.count := -32;
+  item.signature.start := -41; item.signature.count := -42
+END Mark;
+
+PROCEDURE Marked*(item: COSE.Sign1): BOOLEAN;
+BEGIN
+  RETURN (item.protected.start = -11) & (item.protected.count = -12)
+         & (item.unprotected.start = -21) & (item.unprotected.count = -22)
+         & (item.payload.start = -31) & (item.payload.count = -32)
+         & (item.signature.start = -41) & (item.signature.count = -42)
+END Marked;
+
+PROCEDURE Part(r: Bytes.Range; start, count: INTEGER; name, what: ARRAY OF BYTE);
+BEGIN Check.That((r.start = start) & (r.count = count), name, what) END Part;
+
+(* Parse with exactly the scratch the profile asks for, between guards. *)
+PROCEDURE Parse*(bytes: ARRAY OF BYTE; p: COSE.Profile; VAR item: COSE.Sign1; VAR at: INTEGER;
+                 name: ARRAY OF BYTE): INTEGER;
+VAR status, n: INTEGER;
+BEGIN
+  n := COSE.Scratch(p); ASSERT(n + 16 <= LEN(scratch)); Check.Guard(scratch);
+  status := COSE.Parse(bytes, p, WINDOW(scratch, 8, n), item, at);
+  Check.That(Check.Guarded(WINDOW(scratch, 0, 8)) & Check.Guarded(WINDOW(scratch, 8 + n, LEN(scratch) - 8 - n)),
+             name, "scratch keeps to its bounds"::bytes)
+  RETURN status
+END Parse;
+
+(* Write these parts as a message in too little room, then in just enough. *)
+PROCEDURE Rewrite(whole, head, map, body, tag: ARRAY OF BYTE; p: COSE.Profile; name: ARRAY OF BYTE);
+VAR n, used: INTEGER;
+BEGIN
+  n := LEN(whole); Check.Same(COSE.Sign1Size(head, map, body, tag), n, name, "Sign1Size"::bytes);
+  Check.Guard(WINDOW(out, 0, n + 16)); used := 8;
+  Check.Same(COSE.WriteSign1(head, map, body, tag, p, scratch, WINDOW(out, 0, n + 7), used),
+             COSE.NoSpace, name, "WriteSign1 a byte short"::bytes);
+  Check.That((used = 8) & Check.Guarded(WINDOW(out, 0, n + 16)), name, "WriteSign1 refused writes nothing"::bytes);
+  Check.Same(COSE.WriteSign1(head, map, body, tag, p, scratch, WINDOW(out, 0, n + 8), used),
+             COSE.Ok, name, "WriteSign1"::bytes);
+  Check.That((used = n + 8) & Check.Guarded(WINDOW(out, 0, 8)) & Check.Guarded(WINDOW(out, n + 8, 8)),
+             name, "WriteSign1 keeps to its bounds"::bytes);
+  Check.That(Bytes.Equal(WINDOW(out, 8, n), whole), name, "WriteSign1 gives the message"::bytes)
+END Rewrite;
+
+(* A message whose parts are at these places. Written again from its parts it
+   is the same, unless its heads are longer than they need to be. *)
+PROCEDURE Accepted*(name: ARRAY OF BYTE; which: INTEGER; hex: ARRAY OF BYTE;
+                    h, hn, u, un, p, pn, s, sn: INTEGER);
+VAR profile: COSE.Profile; item: COSE.Sign1; at: INTEGER;
+BEGIN
+  Choose(which, profile); Check.Decode(hex, message); at := -77;
+  Check.Same(Parse(WINDOW(message.bytes, 0, message.used), profile, item, at, name), COSE.Ok, name, "Parse"::bytes);
+  Check.Same(at, -1, name, "errorAt"::bytes);
+  Part(item.protected, h, hn, name, "protected"::bytes); Part(item.unprotected, u, un, name, "unprotected"::bytes);
+  Part(item.payload, p, pn, name, "payload"::bytes); Part(item.signature, s, sn, name, "signature"::bytes);
+  IF (which # Loose) & (Check.failures = 0) THEN
+    Rewrite(WINDOW(message.bytes, 0, message.used), WINDOW(message.bytes, h, hn), WINDOW(message.bytes, u, un),
+            WINDOW(message.bytes, p, pn), WINDOW(message.bytes, s, sn), profile, name)
+  END
+END Accepted;
+
+(* A message refused with the status, at a byte of the message. *)
+PROCEDURE Refused*(name: ARRAY OF BYTE; which: INTEGER; hex: ARRAY OF BYTE; status, at: INTEGER);
+VAR profile: COSE.Profile; item: COSE.Sign1; got: INTEGER;
+BEGIN
+  Choose(which, profile); Check.Decode(hex, message); Mark(item); got := -77;
+  Check.Same(Parse(WINDOW(message.bytes, 0, message.used), profile, item, got, name), status, name, "Parse"::bytes);
+  Check.Same(got, at, name, "errorAt"::bytes);
+  Check.That(Marked(item), name, "a refusal leaves item"::bytes)
+END Refused;
+
+(* WriteSign1 refuses these headers, and writes nothing. *)
+PROCEDURE Unwritten(head, map: ARRAY OF BYTE; p: COSE.Profile; status: INTEGER; name: ARRAY OF BYTE);
+VAR used: INTEGER; tag: ARRAY 64 OF BYTE;
+BEGIN
+  Check.Fill(tag); Check.Guard(WINDOW(out, 0, 400)); used := 3;
+  Check.Same(COSE.WriteSign1(head, map, "body"::bytes, tag, p, scratch, WINDOW(out, 0, 400), used),
+             status, name, "WriteSign1"::bytes);
+  Check.That((used = 3) & Check.Guarded(WINDOW(out, 0, 400)), name, "WriteSign1 refused writes nothing"::bytes)
+END Unwritten;
+
+(* A message with a protected header that is refused, and that header alone. *)
+PROCEDURE BadProtected*(name: ARRAY OF BYTE; which: INTEGER; hex, part: ARRAY OF BYTE; status, at: INTEGER);
+VAR p: COSE.Profile;
+BEGIN
+  Refused(name, which, hex, status, at);
+  Choose(which, p); Check.Decode(part, protected);
+  Unwritten(WINDOW(protected.bytes, 0, protected.used), ""::bytes, p, status, name)
+END BadProtected;
+
+(* The same for the unprotected map, beside {1: -8, 3: "a/b"}. *)
+PROCEDURE BadUnprotected*(name: ARRAY OF BYTE; which: INTEGER; hex, part: ARRAY OF BYTE; status, at: INTEGER);
+VAR p: COSE.Profile;
+BEGIN
+  Refused(name, which, hex, status, at);
+  Choose(which, p); Check.Decode(part, unprotected); Check.Decode("a201270363612f62"::bytes, protected);
+  Unwritten(WINDOW(protected.bytes, 0, protected.used), WINDOW(unprotected.bytes, 0, unprotected.used), p, status, name)
+END BadUnprotected;
+
+(* CheckProtected of a header that stands three bytes into its array. at is
+   counted from the header's start, and -1 for none. *)
+PROCEDURE Checked*(name: ARRAY OF BYTE; which, content: INTEGER; hex: ARRAY OF BYTE; status, at: INTEGER);
+VAR p: COSE.Profile; item: COSE.Sign1; got, i: INTEGER;
+
+  PROCEDURE With(mediaType: ARRAY OF BYTE);
+  BEGIN
+    Check.Same(COSE.CheckProtected(WINDOW(out, 0, 6 + protected.used), item, p, mediaType, got),
+               status, name, "CheckProtected"::bytes)
+  END With;
+
+BEGIN
+  Choose(which, p); Check.Decode(hex, protected); Check.Guard(WINDOW(out, 0, 6 + protected.used));
+  FOR i := 0 TO protected.used - 1 DO out[3 + i] := protected.bytes[i] END;
+  Mark(item); item.protected.start := 3; item.protected.count := protected.used; got := -77;
+  IF content = Media THEN p.content := COSE.Media; With("application/example"::bytes)
+  ELSE
+    IF content # NoContent THEN p.content := COSE.Format END;
+    IF content = Big THEN p.format := 65535 END;
+    With(""::bytes)
+  END;
+  IF at >= 0 THEN INC(at, 3) END;
+  Check.Same(got, at, name, "errorAt"::bytes)
+END Checked;
+
+(* WriteProtected, which CheckProtected then accepts. *)
+PROCEDURE Written*(algorithm, content, format: INTEGER; mediaType, hex: ARRAY OF BYTE);
+VAR p: COSE.Profile; item: COSE.Sign1; used, at, n: INTEGER;
+BEGIN
+  COSE.Defaults(p, algorithm, 64); p.content := content; p.format := format;
+  Check.Decode(hex, wanted); n := wanted.used; Check.Guard(WINDOW(out, 0, n + 16)); used := 8;
+  Check.Same(COSE.WriteProtected(p, mediaType, WINDOW(out, 0, n + 7), used), COSE.NoSpace,
+             hex, "WriteProtected a byte short"::bytes);
+  Check.That((used = 8) & Check.Guarded(WINDOW(out, 0, n + 16)), hex, "WriteProtected refused writes nothing"::bytes);
+  Check.Same(COSE.WriteProtected(p, mediaType, WINDOW(out, 0, n + 8), used), COSE.Ok, hex, "WriteProtected"::bytes);
+  Check.That((used = n + 8) & Check.Guarded(WINDOW(out, 0, 8)) & Check.Guarded(WINDOW(out, n + 8, 8)),
+             hex, "WriteProtected keeps to its bounds"::bytes);
+  Check.That(Check.Equal(WINDOW(out, 8, n), wanted), hex, "WriteProtected gives the header"::bytes);
+  Mark(item); item.protected.start := 8; item.protected.count := n;
+  Check.Same(COSE.CheckProtected(out, item, p, mediaType, at), COSE.Ok, hex, "CheckProtected"::bytes)
+END Written;
+
+(* The Take of these tests: append to long. *)
+PROCEDURE Collect(VAR sink: COSE.Sink; part: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(part) - 1 DO long[sink(Gather).used + i] := part[i] END;
+  INC(sink(Gather).used, LEN(part)); INC(sink(Gather).parts)
+END Collect;
+
+(* Leave the bytes to sign in out[8 ..], written in too little room, then in
+   just enough, and give how many. FeedToSign has to give the same ones, both
+   times it is asked. *)
+PROCEDURE ToSign(head, extra, body: ARRAY OF BYTE; name: ARRAY OF BYTE): INTEGER;
+VAR n, used, again: INTEGER; g: Gather;
+BEGIN
+  n := COSE.ToSignSize(head, extra, body); Check.Guard(WINDOW(out, 0, n + 16)); used := 8;
+  Check.Same(COSE.WriteToSign(head, extra, body, WINDOW(out, 0, n + 7), used), COSE.NoSpace,
+             name, "WriteToSign a byte short"::bytes);
+  Check.That((used = 8) & Check.Guarded(WINDOW(out, 0, n + 16)), name, "WriteToSign refused writes nothing"::bytes);
+  Check.Same(COSE.WriteToSign(head, extra, body, WINDOW(out, 0, n + 8), used), COSE.Ok, name, "WriteToSign"::bytes);
+  Check.That((used = n + 8) & Check.Guarded(WINDOW(out, 0, 8)) & Check.Guarded(WINDOW(out, n + 8, 8)),
+             name, "WriteToSign keeps to its bounds"::bytes);
+  FOR again := 1 TO 2 DO
+    g.used := 0; g.parts := 0; COSE.FeedToSign(head, extra, body, Collect, g);
+    Check.Same(g.parts, 6, name, "FeedToSign parts"::bytes);
+    Check.That(Bytes.Equal(WINDOW(long, 0, g.used), WINDOW(out, 8, n)), name, "FeedToSign gives what WriteToSign writes"::bytes)
+  END
+  RETURN n
+END ToSign;
+
+PROCEDURE Signed*(head, extra, body, hex: ARRAY OF BYTE);
+VAR n: INTEGER;
+BEGIN
+  Check.Decode(head, protected); Check.Decode(extra, external); Check.Decode(body, payload); Check.Decode(hex, wanted);
+  n := ToSign(WINDOW(protected.bytes, 0, protected.used), WINDOW(external.bytes, 0, external.used),
+              WINDOW(payload.bytes, 0, payload.used), hex);
+  Check.That(Check.Equal(WINDOW(out, 8, n), wanted), hex, "the bytes to sign"::bytes)
+END Signed;
+
+(* A payload of n bytes, whose byte string has this head, in a message without
+   headers and in its bytes to sign. *)
+PROCEDURE Long*(n: INTEGER; head: ARRAY OF BYTE);
+VAR body: ARRAY 70000 OF BYTE; tag: ARRAY 64 OF BYTE; p: COSE.Profile; item: COSE.Sign1; size, at, used: INTEGER;
+BEGIN
+  Check.Fill(body); Check.Fill(tag); Choose(Bare, p); Check.Decode(head, wanted);
+  size := ToSign(""::bytes, ""::bytes, WINDOW(body, 0, n), head);
+  Check.Same(size, 14 + wanted.used + n, head, "bytes to sign"::bytes);
+  Check.That((out[8] = 84H) & (out[9] = 6AH) & Bytes.Equal(WINDOW(out, 10, 10), "Signature1"::bytes)
+             & (out[20] = 40H) & (out[21] = 40H)
+             & Check.Equal(WINDOW(out, 22, wanted.used), wanted)
+             & Bytes.Equal(WINDOW(out, 22 + wanted.used, n), WINDOW(body, 0, n)), head, "the bytes to sign a long payload"::bytes);
+  used := 0;
+  Check.Same(COSE.WriteSign1(""::bytes, ""::bytes, WINDOW(body, 0, n), tag, p, scratch, out, used), COSE.Ok,
+             head, "WriteSign1"::bytes);
+  Check.That((used = 3 + wanted.used + n + 66) & (out[0] = 84H) & (out[1] = 40H) & (out[2] = 0A0H)
+             & Check.Equal(WINDOW(out, 3, wanted.used), wanted) & (out[used - 66] = 58H) & (out[used - 65] = 64)
+             & Bytes.Equal(WINDOW(out, used - 64, 64), tag), head, "a message with a long payload"::bytes);
+  Check.Same(Parse(WINDOW(out, 0, used), p, item, at, head), COSE.Ok, head, "Parse"::bytes);
+  Check.That((item.payload.count = n) & Bytes.Equal(WINDOW(out, item.payload.start, item.payload.count), WINDOW(body, 0, n)),
+             head, "payload"::bytes)
+END Long;
+
+(* A message cut after every number of bytes. spots has, for each, the byte
+   where it is refused. *)
+PROCEDURE Cuts*(which: INTEGER; hex, spots: ARRAY OF BYTE);
+VAR p: COSE.Profile; item: COSE.Sign1; n, at: INTEGER;
+BEGIN
+  Choose(which, p); Check.Decode(hex, message); Check.Decode(spots, wanted);
+  Check.Same(wanted.used, message.used, hex, "a place for every cut"::bytes);
+  FOR n := 0 TO message.used - 1 DO
+    Mark(item); at := -77;
+    Check.Same(Parse(WINDOW(message.bytes, 0, n), p, item, at, hex), COSE.Truncated, hex, "Parse of a cut message"::bytes);
+    Check.Same(at, wanted.bytes[n], hex, "errorAt in a cut message"::bytes);
+    Check.That(Marked(item), hex, "a cut message leaves item"::bytes)
+  END
+END Cuts;
+
+(* A published message with a tag of so many bytes, and the bytes its author
+   signed. When changed, the message was altered after signing, so its own
+   bytes to sign have to be others. *)
+PROCEDURE Published*(name, hex: ARRAY OF BYTE; tag, signature: INTEGER; extra, tosign: ARRAY OF BYTE; changed: BOOLEAN);
+VAR p: COSE.Profile; item: COSE.Sign1; at, n: INTEGER;
+BEGIN
+  Choose(Strict, p); p.signature := signature; Check.Decode(hex, message);
+  IF tag > 0 THEN
+    Mark(item);
+    Check.Same(Parse(WINDOW(message.bytes, 0, message.used), p, item, at, name), COSE.Tagged, name, "Parse with the tag"::bytes);
+    Check.That((at = 0) & Marked(item), name, "the tag is refused at 0"::bytes)
+  END;
+  Check.Same(Parse(WINDOW(message.bytes, tag, message.used - tag), p, item, at, name), COSE.Ok, name, "Parse"::bytes);
+  IF Check.failures = 0 THEN
+    INC(item.protected.start, tag); INC(item.unprotected.start, tag);
+    INC(item.payload.start, tag); INC(item.signature.start, tag);
+    Rewrite(WINDOW(message.bytes, tag, message.used - tag),
+            WINDOW(message.bytes, item.protected.start, item.protected.count),
+            WINDOW(message.bytes, item.unprotected.start, item.unprotected.count),
+            WINDOW(message.bytes, item.payload.start, item.payload.count),
+            WINDOW(message.bytes, item.signature.start, item.signature.count), p, name);
+    Check.Decode(extra, external); Check.Decode(tosign, wanted);
+    n := ToSign(WINDOW(message.bytes, item.protected.start, item.protected.count),
+                WINDOW(external.bytes, 0, external.used),
+                WINDOW(message.bytes, item.payload.start, item.payload.count), name);
+    Check.That(Check.Equal(WINDOW(out, 8, n), wanted) = ~changed, name, "the bytes to sign"::bytes)
+  END
+END Published;
+
+END Expect.

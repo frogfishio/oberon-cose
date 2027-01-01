@@ -1,0 +1,56 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* Every procedure of the library in a program without a heap: a message
+   is written, taken apart, checked and summed in parts. Such a
+   program cannot print, so a failed ASSERT is the only message. *)
+MODULE Main;
+IMPORT Bytes, CBOR, COSE;
+
+TYPE
+  Sum = RECORD (COSE.Sink) bytes, sum: INTEGER END;
+
+VAR
+  message, sign: ARRAY 256 OF BYTE;
+  scratch: ARRAY 576 OF BYTE;
+
+PROCEDURE Add(VAR s: INTEGER; part: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(part) - 1 DO s := (s * 31 + part[i]) MOD 1000003 END END Add;
+
+PROCEDURE Take(VAR sink: COSE.Sink; part: ARRAY OF BYTE);
+BEGIN INC(sink(Sum).bytes, LEN(part)); Add(sink(Sum).sum, part) END Take;
+
+PROCEDURE main(): INTEGER;
+VAR p: COSE.Profile; item: COSE.Sign1; s: Sum; head: ARRAY 8 OF BYTE; map: ARRAY 8 OF BYTE; tag: ARRAY 64 OF BYTE;
+    whole, n, k, m, at, sum: INTEGER;
+BEGIN
+  COSE.Defaults(p, COSE.EdDSA, COSE.Ed25519Bytes);
+  ASSERT(COSE.ValidProfile(p) & (COSE.Scratch(p) = LEN(scratch)));
+  FOR n := 0 TO 63 DO tag[n] := n END;
+  m := 0; ASSERT((CBOR.WriteMap(map, m, 1) = CBOR.Ok) & (CBOR.WriteInt(map, m, 4) = CBOR.Ok) & (CBOR.WriteInt(map, m, 7) = CBOR.Ok));
+  k := 0; ASSERT(COSE.WriteProtected(p, ""::bytes, head, k) = COSE.Ok);
+  ASSERT((k = 3) & (head[0] = 0A1H) & (head[1] = 1) & (head[2] = 27H));
+  whole := 0;
+  ASSERT(COSE.WriteSign1(WINDOW(head, 0, k), WINDOW(map, 0, m), "content"::bytes, tag, p, scratch, message, whole) = COSE.Ok);
+  ASSERT(whole = COSE.Sign1Size(WINDOW(head, 0, k), WINDOW(map, 0, m), "content"::bytes, tag));
+
+  ASSERT((COSE.Parse(WINDOW(message, 0, whole), p, scratch, item, at) = COSE.Ok) & (at = -1));
+  ASSERT(COSE.CheckProtected(message, item, p, ""::bytes, at) = COSE.Ok);
+  ASSERT(Bytes.Equal(WINDOW(message, item.payload.start, item.payload.count), "content"::bytes));
+  ASSERT(Bytes.Equal(WINDOW(message, item.signature.start, item.signature.count), tag));
+
+  n := 0;
+  ASSERT(COSE.WriteToSign(WINDOW(message, item.protected.start, item.protected.count), "outside"::bytes, "content"::bytes, sign, n) = COSE.Ok);
+  ASSERT(n = COSE.ToSignSize(WINDOW(head, 0, k), "outside"::bytes, "content"::bytes));
+  sum := 0; Add(sum, WINDOW(sign, 0, n));
+  s.bytes := 0; s.sum := 0; COSE.FeedToSign(WINDOW(head, 0, k), "outside"::bytes, "content"::bytes, Take, s);
+  ASSERT((s.bytes = n) & (s.sum = sum));
+
+  ASSERT((COSE.Parse(WINDOW(message, 0, whole - 1), p, scratch, item, at) = COSE.Truncated) & (at = whole - 66));
+  message[0] := 83H;
+  ASSERT((COSE.Parse(WINDOW(message, 0, whole), p, scratch, item, at) = COSE.NotSign1) & (at = 0))
+  RETURN 0
+END main;
+
+END Main.

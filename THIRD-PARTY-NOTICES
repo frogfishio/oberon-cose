@@ -1,0 +1,11 @@
+Third-party material in @oberon/cose
+
+The library's source is MIT, under LICENSE. The tests use published test
+vectors from others, kept unchanged in tests/vectors:
+
+tests/vectors/cose-wg
+  Sign1 examples of the IETF COSE working group, from cose-wg/Examples at
+  revision 53c9d634333bb4f529d78f5980fffa2667ee2c12. Released into the public
+  domain under the Unlicense, a copy of which is with them.
+
+The example in README.md and examples is one of these messages.

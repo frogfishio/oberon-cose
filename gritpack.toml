@@ -1,0 +1,15 @@
+[package]
+name = "@oberon/cose"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "The framing of signed messages, COSE_Sign1 (RFC 9052): find the parts, check the headers, give the exact bytes to sign, write the message. It does not check signatures."
+keywords = ["oberon", "oberon-07z", "cose", "sign1", "rfc9052", "cbor", "signature"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "LICENSE", "THIRD-PARTY-NOTICES"]
+
+[dependencies]
+"@oberon/cbor" = "=0.1.0"
+"@oberon/stdlib" = "=1.0.0"

@@ -1,0 +1,87 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Take a signed message apart, check that its header is the kind we deal in,
+   and show the bytes its signature covers. The signature itself is NOT
+   checked here, so nothing below shows who wrote the message. *)
+IMPORT COSE, CBOR, Diag := CBOR.Diag, Bytes, IO, C := IO.Console, Text;
+
+CONST
+  (* {1: -8, 3: 0}, {4: '11'}, 'This is the content.' and a signature: an
+     example of the COSE working group, without its tag. *)
+  Sent = "8445a2012703 00a104423131 54546869732069732074686520636f6e74656e742e"
+    + "58407142fd2ff96d56db85bee905a76ba1d0b7321a95c8c4d3607c5781932b7afb87"
+    + "11497dfa751bf40b58b3bcc32300b1487f3db34085eef013bf08f4a44d6fef0d";
+
+VAR message, toSign: ARRAY 256 OF BYTE;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(C.PrintLine(line) = IO.Ok) END Print;
+
+(* The bytes that hexadecimal digits stand for, and how many. *)
+PROCEDURE Decode(hex: STRING; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR i, n, at, digit: INTEGER;
+BEGIN
+  n := 0;
+  FOR i := 0 TO LEN(hex) - 1 DO
+    IF hex[i] # " " THEN
+      ASSERT(Text.ParseIntBase(STR(hex[i]), 16, digit, at) = 0);
+      IF ODD(n) THEN dst[n DIV 2] := dst[n DIV 2] + digit ELSE dst[n DIV 2] := 16 * digit END;
+      INC(n)
+    END
+  END
+  RETURN n DIV 2
+END Decode;
+
+(* An encoded header, in CBOR's diagnostic notation. *)
+PROCEDURE Shown(map: ARRAY OF BYTE): STRING;
+VAR limits: CBOR.Limits; whole: Bytes.Range; text: ARRAY 256 OF BYTE;
+    none: ARRAY 1 OF BYTE; n, at: INTEGER; line: STRING;
+BEGIN
+  CBOR.Defaults(limits); n := 0; line := "none";
+  IF LEN(map) > 0 THEN
+    ASSERT(Bytes.Prefix(map, LEN(map), whole));
+    ASSERT(Diag.Render(map, whole, limits, none, text, n, at) = Diag.Ok);
+    ASSERT(Bytes.Prefix(text, n, whole) & (Text.DecodeField(text, whole, line, at) = 0))
+  END
+  RETURN line
+END Shown;
+
+PROCEDURE Hex(bytes: ARRAY OF BYTE): STRING;
+VAR line: STRING; i: INTEGER;
+BEGIN
+  line := "";
+  FOR i := 0 TO LEN(bytes) - 1 DO
+    line := line + Text.FromIntBase(bytes[i] DIV 16, 16) + Text.FromIntBase(bytes[i] MOD 16, 16)
+  END
+  RETURN line
+END Hex;
+
+PROCEDURE main(): INTEGER;
+VAR profile: COSE.Profile; item: COSE.Sign1; scratch: ARRAY 576 OF BYTE;
+    size, status, at, n, exit: INTEGER; payload: STRING;
+BEGIN
+  COSE.Defaults(profile, COSE.EdDSA, COSE.Ed25519Bytes);
+  profile.content := COSE.Format; profile.format := 0;      (* text/plain *)
+
+  size := Decode(Sent, message); exit := 0;
+  status := COSE.Parse(WINDOW(message, 0, size), profile, scratch, item, at);
+  IF status = COSE.Ok THEN
+    status := COSE.CheckProtected(WINDOW(message, 0, size), item, profile, ""::bytes, at)
+  END;
+  IF status # COSE.Ok THEN
+    Print("refused at byte " + Text.FromInt(at) + ", status " + Text.FromInt(status)); exit := 1
+  ELSE
+    ASSERT(Text.DecodeField(message, item.payload, payload, at) = 0);
+    n := 0;
+    ASSERT(COSE.WriteToSign(WINDOW(message, item.protected.start, item.protected.count), ""::bytes,
+                            WINDOW(message, item.payload.start, item.payload.count), toSign, n) = COSE.Ok);
+    Print("protected header:   " + Shown(WINDOW(message, item.protected.start, item.protected.count)));
+    Print("unprotected header: " + Shown(WINDOW(message, item.unprotected.start, item.unprotected.count)));
+    Print("payload:            " + payload);
+    Print("signature:          " + Text.FromInt(item.signature.count) + " bytes, NOT checked by this program");
+    Print("bytes to sign:      " + Hex(WINDOW(toSign, 0, n)))
+  END
+  RETURN exit
+END main;
+END Main.

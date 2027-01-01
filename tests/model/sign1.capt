@@ -1,0 +1,593 @@
+;; SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft
+;; SPDX-License-Identifier: MIT
+;;
+;; COSE_Sign1 written from RFC 9052 (sections 3, 4.2 and 4.4) and RFC 8949
+;; (sections 3 and 4.2.1), and the generator of tests/src/Cases.ob.
+;;
+;;   captain build tests/model/sign1.capt -o sign1.capb
+;;   captain run sign1.capb write tests=$PWD/tests --allow-write $PWD/tests
+;;   captain run sign1.capb check tests=$PWD/tests     fails if it would change
+;;
+;; The model builds a message as the list of its CBOR events, a head with its
+;; bytes each, so it knows where every event starts. It damages a message by
+;; writing another list, and says which event has to be refused. It shares no
+;; code with the library, and calls no other COSE or CBOR program.
+;;
+;; Nothing is written unless the model also rebuilds every Sign1 message in
+;; tests/vectors/cose-wg byte for byte, and its bytes to sign:
+;;
+;;   https://github.com/cose-wg/Examples (public domain, the Unlicense)
+;;   revision 53c9d634333bb4f529d78f5980fffa2667ee2c12, the files unchanged,
+;;   with the SHA-256 in `published` below
+;;
+;; Everything is lowercase hexadecimal text until it is written.
+module Cose::Sign1Model.
+
+use Std::Json.
+use Std::Text.
+
+problem why: Text -> Err [ ret Err { kind: #CheckFailed, message: why }. ].
+
+;; --- bytes -------------------------------------------------------------------
+
+digitOf unit: i32 -> i32 [ ret (unit >= 97) ifTrue: [ unit - 87 ] ifFalse: [ unit - 48 ]. ].
+
+octets hex: Text -> List[i32] [
+  units := (hex codePoints).
+  out := List empty: i32.
+  i := 0.
+  [ i < (units count) ] whileTrue: [
+    out := out push: ((digitOf unit: (units at: i)) * 16) + (digitOf unit: (units at: i + 1)).
+    i := i + 2.
+  ].
+  ret out.
+].
+
+number value: i64 bytes: i32 -> Text [ ret ((Octets integer: value bytes: bytes order: #Big) hex). ].
+
+part data: List[i32] from: i32 to: i32 -> Text [
+  out := List empty: Text.
+  i := from.
+  [ i < to ] whileTrue: [ out := out push: (number value: ((data at: i) as: i64) bytes: 1). i := i + 1 ].
+  ret out join: "".
+].
+
+size hex: Text -> i32 [ ret (hex size) / 2. ].
+lower text: Text -> Text [
+  out := text.
+  (#( "Aa", "Bb", "Cc", "Dd", "Ee", "Ff" )) forEach: [ :p | c := (p characters). out := out replace: (c at: 0) with: (c at: 1) ].
+  ret out.
+].
+
+;; n bytes 3, 10, 17, ... modulo 253: the filler of the tests.
+filled n: i32 -> Text [
+  out := List empty: Text.
+  i := 0.
+  [ i < n ] whileTrue: [
+    v := (i * 7) + 3.
+    out := out push: (number value: ((v - ((v / 253) * 253)) as: i64) bytes: 1).
+    i := i + 1.
+  ].
+  ret out join: "".
+].
+
+;; --- CBOR, RFC 8949 section 3, in the shortest form --------------------------
+
+head major: i32 value: i64 -> Text [
+  lead := (major * 32) as: i64.
+  (value < (24 as: i64)) ifTrue: [ ret number value: lead + value bytes: 1 ].
+  (value < (256 as: i64)) ifTrue: [ ret (number value: lead + 24 bytes: 1) append: (number value: value bytes: 1) ].
+  (value < (65536 as: i64)) ifTrue: [ ret (number value: lead + 25 bytes: 1) append: (number value: value bytes: 2) ].
+  (value < 4294967296) ifTrue: [ ret (number value: lead + 26 bytes: 1) append: (number value: value bytes: 4) ].
+  ret (number value: lead + 27 bytes: 1) append: (number value: value bytes: 8).
+].
+
+int value: i64 -> Text [
+  (value >= (0 as: i64)) ifTrue: [ ret head major: 0 value: value ].
+  ret head major: 1 value: ((0 as: i64) - 1) - value.
+].
+bytes hex: Text -> Text [ ret (head major: 2 value: ((size hex: hex) as: i64)) append: hex. ].
+text plain: Text -> Text [
+  hex := ((Octets fromUtf8: plain) hex).
+  ret (head major: 3 value: ((size hex: hex) as: i64)) append: hex.
+].
+
+;; Where the item at `at` ends. Definite lengths only.
+itemEnd data: List[i32] at: i32 -> i32 [
+  first := data at: at.
+  major := first / 32.
+  low := first - (major * 32).
+  next := at + 1.
+  value := low.
+  (low >= 24) ifTrue: [
+    n := (low = 24) ifTrue: [ 1 ] ifFalse: [ (low = 25) ifTrue: [ 2 ] ifFalse: [ 4 ] ].
+    value := 0.
+    [ n > 0 ] whileTrue: [ value := (value * 256) + (data at: next). next := next + 1. n := n - 1 ].
+  ].
+  ((major = 2) | (major = 3)) ifTrue: [ ret next + value ].
+  items := (major = 4) ifTrue: [ value ] ifFalse: [ (major = 5) ifTrue: [ value * 2 ] ifFalse: [ (major = 6) ifTrue: [ 1 ] ifFalse: [ 0 ] ] ].
+  [ items > 0 ] whileTrue: [ next := itemEnd data: data at: next. items := items - 1 ].
+  ret next.
+].
+
+;; --- COSE, RFC 9052 section 4 ------------------------------------------------
+
+;; Section 4.4. A protected header without parameters is signed as no bytes.
+toSign protected: Text external: Text payload: Text -> Text [
+  body := ((protected = "a0") | (protected = "b800")) ifTrue: [ "" ] ifFalse: [ protected ].
+  ret (((("84" append: (text plain: "Signature1")) append: (bytes hex: body)) append: (bytes hex: external)) append: (bytes hex: payload)).
+].
+
+message protected: Text unprotected: Text payload: Text signature: Text -> Text [
+  ret ((("84" append: (bytes hex: protected)) append: unprotected) append: (bytes hex: payload)) append: (bytes hex: signature).
+].
+
+;; --- the messages ------------------------------------------------------------
+
+mediaText x: i32 -> Text [ ret "application/example". ].
+;; { 1: -8, 3: mediaText }
+header x: i32 -> Text [ ret ((("a201" append: (int value: (0 as: i64) - 8)) append: "03") append: (text plain: (mediaText x: 0))). ].
+payload x: i32 -> Text [ ret ((Octets fromUtf8: "This is the content.") hex). ].
+signature x: i32 -> Text [ ret filled n: 64. ].
+
+;; The events a line stands for: hexadecimal, or P, Y or G for the usual
+;; protected header, payload and signature. p, y and g are their contents, without
+;; the head of the byte string.
+events line: Text -> List[Text] [
+  ret (split text: line on: " ") collect: [ :w |
+    (w = "P") ifTrue: [ bytes hex: (header x: 0) ] ifFalse: [
+      (w = "Y") ifTrue: [ bytes hex: (payload x: 0) ] ifFalse: [
+        (w = "G") ifTrue: [ bytes hex: (signature x: 0) ] ifFalse: [
+          (w = "p") ifTrue: [ header x: 0 ] ifFalse: [
+            (w = "y") ifTrue: [ payload x: 0 ] ifFalse: [
+              (w = "g") ifTrue: [ signature x: 0 ] ifFalse: [ w ] ] ] ] ] ]
+  ].
+].
+
+;; Where event k of a list starts.
+start list: List[Text] k: i32 -> i32 [
+  at := 0.
+  i := 0.
+  [ i < k ] whileTrue: [ at := at + (size hex: (list at: i)). i := i + 1 ].
+  ret at.
+].
+
+;; For every length n short of the whole: where the first event starts that
+;; does not end within n bytes.
+cuts list: List[Text] -> List[i32] [
+  out := List empty: i32.
+  at := 0.
+  list forEach: [ :e |
+    n := 0.
+    [ n < (size hex: e) ] whileTrue: [ out := out push: at. n := n + 1 ].
+    at := at + (size hex: e).
+  ].
+  ret out.
+].
+
+;; --- the Oberon module -------------------------------------------------------
+
+literal text: Text -> Text [ ret ("\"" append: text) append: "\"::bytes". ].
+call name: Text of: List[Text] -> Text [ ret ((("  " append: name) append: "(") append: (of join: ", ")) append: ")". ].
+decimal n: i32 -> Text [ ret Text from: n. ].
+
+accepted name: Text profile: Text line: Text -> Text [
+  list := events line: line.
+  whole := list join: "".
+  data := octets hex: whole.
+  spots := List empty: Text.
+  at := start list: list k: 1.
+  k := 0.
+  [ k < 4 ] whileTrue: [
+    end := itemEnd data: data at: at.
+    ;; a byte string's content, but the whole of the map
+    from := at.
+    (k != 1) ifTrue: [
+      low := (data at: at) - 64.
+      from := at + ((low < 24) ifTrue: [ 1 ] ifFalse: [ (low = 24) ifTrue: [ 2 ] ifFalse: [ (low = 25) ifTrue: [ 3 ] ifFalse: [ 5 ] ] ]).
+    ].
+    spots := (spots push: (decimal n: from)) push: (decimal n: end - from).
+    at := end.
+    k := k + 1.
+  ].
+  args := ((#( (literal text: name) )) push: profile) push: (literal text: whole).
+  spots forEach: [ :s | args := args push: s ].
+  ret call name: "Accepted" of: args.
+].
+
+refused name: Text profile: Text line: Text status: Text k: i32 -> Text [
+  list := events line: line.
+  ret call name: "Refused" of: #( (literal text: name), profile, (literal text: (list join: "")),
+    ("COSE." append: status), (decimal n: (start list: list k: k)) ).
+].
+
+;; A protected header that is refused, in a message and as a part.
+protected name: Text profile: Text line: Text status: Text k: i32 -> Text [
+  list := events line: line.
+  inner := list join: "".
+  whole := message protected: inner unprotected: "a0" payload: (payload x: 0) signature: (signature x: 0).
+  lead := (size hex: (bytes hex: inner)) - (size hex: inner).
+  ret call name: "BadProtected" of: #( (literal text: name), profile, (literal text: whole), (literal text: inner),
+    ("COSE." append: status), (decimal n: (1 + lead) + (start list: list k: k)) ).
+].
+
+;; The same for the unprotected map.
+unprotected name: Text profile: Text line: Text status: Text k: i32 -> Text [
+  list := events line: line.
+  inner := list join: "".
+  whole := message protected: (header x: 0) unprotected: inner payload: (payload x: 0) signature: (signature x: 0).
+  before := 1 + (size hex: (bytes hex: (header x: 0))).
+  ret call name: "BadUnprotected" of: #( (literal text: name), profile, (literal text: whole), (literal text: inner),
+    ("COSE." append: status), (decimal n: before + (start list: list k: k)) ).
+].
+
+;; What CheckProtected says of a header, given the profile's content type.
+checked name: Text profile: Text content: Text line: Text status: Text k: i32 -> Text [
+  list := events line: line.
+  at := (status = "Ok") ifTrue: [ 0 - 1 ] ifFalse: [ start list: list k: k ].
+  ret call name: "Checked" of: #( (literal text: name), profile, content, (literal text: (list join: "")),
+    ("COSE." append: status), (decimal n: at) ).
+].
+
+written algorithm: i64 content: Text media: Text value: Text -> Text [
+  body := ("01" append: (int value: algorithm)).
+  whole := (value = "") ifTrue: [ "a1" append: body ] ifFalse: [ (("a2" append: body) append: "03") append: value ].
+  ret call name: "Written" of: #( (Text from: algorithm), content, (literal text: media), (literal text: whole) ).
+].
+
+template x: i32 -> Text [
+  ret (#(
+    "(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)",
+    "(* SPDX-License-Identifier: MIT *)",
+    "",
+    "(* Generated by tests/model/sign1.capt. Do not edit. *)",
+    "(* Published: every Sign1 message of the COSE working group's examples.",
+    "   The rest: messages the model builds and damages, with the status and the",
+    "   offset it expects. *)",
+    "MODULE Cases;",
+    "IMPORT COSE, Expect;",
+    "",
+    "" )) join: "\n".
+].
+
+procedure name: Text calls: List[Text] -> Text [
+  opening := ((("PROCEDURE " append: name) append: ";\nBEGIN\n") append: "@USE@").
+  body := opening append: (calls join: ";\n").
+  ret ((body append: "\nEND ") append: name) append: ";\n\n".
+].
+
+;; Calls are written with their module's name.
+qualified text: Text -> Text [
+  out := text replace: "@USE@" with: "".
+  (#( "Accepted", "Refused", "BadProtected", "BadUnprotected", "Checked", "Written", "Signed", "Long", "Cuts", "Published" )) forEach: [ :n |
+    out := out replace: (("  " append: n) append: "(") with: (("  Expect." append: n) append: "(") ].
+  (#( "Canonical", "Strict", "Loose", "LengthFirst", "Bare" )) forEach: [ :n |
+    out := out replace: ((", " append: n) append: ", ") with: ((", Expect." append: n) append: ", ") ].
+  (#( "NoContent", "Media", "Zero", "Big" )) forEach: [ :n |
+    out := out replace: ((", " append: n) append: ", ") with: ((", Expect." append: n) append: ", ") ].
+  ret out.
+].
+
+;; --- accepted, and damaged one way at a time ---------------------------------
+
+goodCalls x: i32 -> List[Text] [
+  out := List empty: Text.
+  out := out push: (accepted name: "the usual message" profile: "Canonical" line: "84 P a1 04 423131 Y G").
+  out := out push: (accepted name: "no unprotected header" profile: "Bare" line: "84 P a0 Y G").
+  out := out push: (accepted name: "protected header of no bytes" profile: "Canonical" line: "84 40 a0 Y G").
+  out := out push: (accepted name: "protected header of an empty map" profile: "Canonical" line: "84 41a0 a0 Y G").
+  out := out push: (accepted name: "algorithm left unprotected" profile: "Canonical" line: "84 40 a2 01 27 04 423131 Y G").
+  out := out push: (accepted name: "empty payload" profile: "Canonical" line: "84 P a0 40 G").
+  out := out push: (accepted name: "text labels, nested maps and arrays" profile: "Canonical"
+    line: "84 P a4 07 83 43a10127 a1 04 423131 43010203 18ff f5 20 f6 6161 a2 00 80 01 a0 Y G").
+  out := out push: (accepted name: "a tag and a float inside a header" profile: "Canonical" line: "84 P a2 05 c1 00 06 f93e00 Y G").
+  out := out push: (accepted name: "labels in another order" profile: "Strict" line: "84 P a2 05 f6 04 423131 Y G").
+  out := out push: (accepted name: "shorter labels first" profile: "LengthFirst" line: "84 P a2 20 f6 1818 f6 Y G").
+  out := out push: (accepted name: "bytewise labels" profile: "Canonical" line: "84 P a2 1818 f6 20 f6 Y G").
+  out := out push: (accepted name: "4 and -4 and 4 as text" profile: "Strict" line: "84 P a3 23 f6 6134 f6 04 f6 Y G").
+  out := out push: (accepted name: "longer heads" profile: "Loose" line: "9804 590018 p b801 1804 58023131 590014 y 5a00000040 g" ).
+  ret out.
+].
+
+shapeCalls x: i32 -> List[Text] [
+  out := List empty: Text.
+  out := out push: (refused name: "nothing" profile: "Canonical" line: "" status: "Truncated" k: 0).
+  out := out push: (refused name: "tag 18" profile: "Canonical" line: "d2 84 P a0 Y G" status: "Tagged" k: 0).
+  out := out push: (refused name: "tag 98" profile: "Strict" line: "d862 84 P a0 Y G" status: "Tagged" k: 0).
+  out := out push: (refused name: "a long tag" profile: "Loose" line: "d812 84 P a0 Y G" status: "Tagged" k: 0).
+  out := out push: (refused name: "a long tag, strictly" profile: "Canonical" line: "d812 84 P a0 Y G" status: "NotMinimal" k: 0).
+  out := out push: (refused name: "one byte more" profile: "Canonical" line: "84 P a0 Y G 00" status: "Trailing" k: 5).
+  out := out push: (refused name: "two messages" profile: "Loose" line: "84 P a0 Y G 84 P a0 Y G" status: "Trailing" k: 5).
+  out := out push: (refused name: "array of three" profile: "Canonical" line: "83 P a0 Y" status: "NotSign1" k: 0).
+  out := out push: (refused name: "array of five" profile: "Canonical" line: "85 P a0 Y G G" status: "NotSign1" k: 0).
+  out := out push: (refused name: "empty array" profile: "Canonical" line: "80" status: "NotSign1" k: 0).
+  out := out push: (refused name: "a map" profile: "Canonical" line: "a2 P a0 Y G" status: "NotSign1" k: 0).
+  out := out push: (refused name: "a byte string" profile: "Canonical" line: "Y" status: "NotSign1" k: 0).
+  out := out push: (refused name: "null" profile: "Canonical" line: "f6" status: "NotSign1" k: 0).
+  out := out push: (refused name: "indefinite array" profile: "Loose" line: "9f P a0 Y G ff" status: "Unsupported" k: 0).
+  out := out push: (refused name: "indefinite protected" profile: "Loose" line: "84 5f 41a0 ff a0 Y G" status: "Unsupported" k: 1).
+  out := out push: (refused name: "indefinite payload" profile: "Canonical" line: "84 P a0 5f Y ff G" status: "Unsupported" k: 3).
+  out := out push: (refused name: "indefinite signature" profile: "Canonical" line: "84 P a0 Y 5f G ff" status: "Unsupported" k: 4).
+  out := out push: (refused name: "long array head" profile: "Canonical" line: "9804 P a0 Y G" status: "NotMinimal" k: 0).
+  out := out push: (refused name: "long protected head" profile: "Strict" line: "84 5801a0 a0 Y G" status: "NotMinimal" k: 1).
+  out := out push: (refused name: "long map head" profile: "Strict" line: "84 P b800 Y G" status: "NotMinimal" k: 2).
+  out := out push: (refused name: "long payload head" profile: "Canonical" line: "84 P a0 580161 G" status: "NotMinimal" k: 3).
+  sig := "590040" append: (signature x: 0).
+  out := out push: (refused name: "long signature head" profile: "Canonical" line: ("84 P a0 Y " append: sig) status: "NotMinimal" k: 4).
+  out := out push: (refused name: "protected header as a map" profile: "Canonical" line: "84 a1 01 27 a0 Y G" status: "WrongType" k: 1).
+  out := out push: (refused name: "protected header as text" profile: "Canonical" line: "84 60 a0 Y G" status: "WrongType" k: 1).
+  out := out push: (refused name: "protected header null" profile: "Canonical" line: "84 f6 a0 Y G" status: "WrongType" k: 1).
+  out := out push: (refused name: "unprotected header as bytes" profile: "Canonical" line: "84 P 41a0 Y G" status: "WrongType" k: 2).
+  out := out push: (refused name: "unprotected header as an array" profile: "Canonical" line: "84 P 80 Y G" status: "WrongType" k: 2).
+  out := out push: (refused name: "detached payload" profile: "Canonical" line: "84 P a0 f6 G" status: "Detached" k: 3).
+  out := out push: (refused name: "payload undefined" profile: "Canonical" line: "84 P a0 f7 G" status: "WrongType" k: 3).
+  out := out push: (refused name: "payload as text" profile: "Canonical" line: "84 P a0 6161 G" status: "WrongType" k: 3).
+  out := out push: (refused name: "payload as an array" profile: "Canonical" line: "84 P a0 81 Y G" status: "WrongType" k: 3).
+  out := out push: (refused name: "signature null" profile: "Canonical" line: "84 P a0 Y f6" status: "WrongType" k: 4).
+  out := out push: (refused name: "signature as text" profile: "Canonical" line: "84 P a0 Y 6161" status: "WrongType" k: 4).
+  out := out push: (refused name: "signatures in an array" profile: "Canonical" line: "84 P a0 Y 81 G" status: "WrongType" k: 4).
+  out := out push: (refused name: "signature of no bytes" profile: "Canonical" line: "84 P a0 Y 40" status: "SignatureLength" k: 4).
+  sig := bytes hex: (filled n: 63).
+  out := out push: (refused name: "signature of 63 bytes" profile: "Canonical" line: ("84 P a0 Y " append: sig) status: "SignatureLength" k: 4).
+  sig := bytes hex: (filled n: 65).
+  out := out push: (refused name: "signature of 65 bytes" profile: "Canonical" line: ("84 P a0 Y " append: sig) status: "SignatureLength" k: 4).
+  out := out push: (refused name: "reserved head" profile: "Loose" line: "84 P a0 5c" status: "Malformed" k: 3).
+  out := out push: (refused name: "stray break" profile: "Loose" line: "84 P ff" status: "Malformed" k: 2).
+  out := out push: (refused name: "a length past any message" profile: "Loose" line: "84 5bffffffffffffffff" status: "TooLarge" k: 1).
+  ret out.
+].
+
+headerCalls x: i32 -> List[Text] [
+  out := List empty: Text.
+  ;; the protected header
+  out := out push: (protected name: "algorithm twice" profile: "Canonical" line: "a2 01 27 01 27" status: "DuplicateKey" k: 3).
+  out := out push: (protected name: "algorithm twice, apart" profile: "Strict" line: "a3 01 27 04 423131 01 26" status: "DuplicateKey" k: 5).
+  out := out push: (protected name: "algorithm twice, spelt twice" profile: "Loose" line: "a2 01 27 1801 27" status: "DuplicateKey" k: 3).
+  out := out push: (protected name: "algorithm last" profile: "Canonical" line: "a2 03 00 01 27" status: "OutOfOrder" k: 3).
+  out := out push: (protected name: "a byte string label" profile: "Canonical" line: "a1 4101 27" status: "BadLabel" k: 1).
+  out := out push: (protected name: "not a map" profile: "Canonical" line: "01" status: "WrongType" k: 0).
+  out := out push: (protected name: "a tagged map" profile: "Loose" line: "c1 a0" status: "WrongType" k: 0).
+  out := out push: (protected name: "bytes after the map" profile: "Canonical" line: "a1 01 27 00" status: "Trailing" k: 3).
+  out := out push: (protected name: "bytes after an empty map" profile: "Canonical" line: "a0 a0" status: "Trailing" k: 1).
+  out := out push: (protected name: "indefinite map" profile: "Loose" line: "bf 01 27 ff" status: "Unsupported" k: 0).
+  out := out push: (protected name: "long label" profile: "Canonical" line: "a1 1801 27" status: "NotMinimal" k: 1).
+  out := out push: (protected name: "long algorithm" profile: "Strict" line: "a1 01 3807" status: "NotMinimal" k: 2).
+  out := out push: (protected name: "a missing value" profile: "Canonical" line: "a2 01 27 03" status: "Truncated" k: 4).
+  out := out push: (protected name: "reserved head" profile: "Canonical" line: "a1 01 1c" status: "Malformed" k: 2).
+  list := events line: ((#( "a2", "01", "27", "03", (text plain: (mediaText x: 0)) )) join: " ").
+  spots := cuts list: list.
+  whole := octets hex: (list join: "").
+  n := 1.
+  [ n < (whole count) ] whileTrue: [
+    inner := part data: whole from: 0 to: n.
+    at := (1 + ((size hex: (bytes hex: inner)) - n)) + (spots at: n).
+    out := out push: (call name: "BadProtected" of: #( (literal text: ("header cut after " append: (Text from: n))), "Canonical",
+      (literal text: (message protected: inner unprotected: "a0" payload: (payload x: 0) signature: (signature x: 0))),
+      (literal text: inner), "COSE.Truncated", (decimal n: at) )).
+    n := n + 1.
+  ].
+  ;; the unprotected header
+  out := out push: (unprotected name: "key identifier twice" profile: "Canonical" line: "a2 04 423131 04 423131" status: "DuplicateKey" k: 3).
+  out := out push: (unprotected name: "key identifier twice, apart" profile: "Strict" line: "a3 04 80 05 81 a1 04 f6 04 80" status: "DuplicateKey" k: 8).
+  out := out push: (unprotected name: "key identifier twice, spelt twice" profile: "Loose" line: "a2 1804 80 04 80" status: "DuplicateKey" k: 3).
+  out := out push: (unprotected name: "a text label twice" profile: "Strict" line: "a3 6161 01 6162 02 6161 03" status: "DuplicateKey" k: 5).
+  out := out push: (unprotected name: "labels out of order" profile: "Canonical" line: "a2 05 f6 04 423131" status: "OutOfOrder" k: 3).
+  out := out push: (unprotected name: "longer label first" profile: "LengthFirst" line: "a2 1818 f6 20 f6" status: "OutOfOrder" k: 3).
+  out := out push: (unprotected name: "a nested map out of order" profile: "Canonical" line: "a1 04 a2 02 00 01 00" status: "OutOfOrder" k: 5).
+  out := out push: (unprotected name: "null as a label" profile: "Canonical" line: "a1 f6 00" status: "BadLabel" k: 1).
+  out := out push: (unprotected name: "an array as a label" profile: "Canonical" line: "a1 81 01 00" status: "BadLabel" k: 1).
+  out := out push: (unprotected name: "a second label of bytes" profile: "Strict" line: "a2 04 423131 4104 00" status: "BadLabel" k: 3).
+  out := out push: (unprotected name: "algorithm in both headers" profile: "Canonical" line: "a2 01 27 04 423131" status: "SharedLabel" k: 1).
+  out := out push: (unprotected name: "content type in both headers" profile: "Strict" line: "a2 04 423131 03 00" status: "SharedLabel" k: 3).
+  out := out push: (unprotected name: "a header where there should be none" profile: "Bare" line: "a1 04 423131" status: "NotBare" k: 0).
+  out := out push: (unprotected name: "text that is not UTF-8" profile: "Canonical" line: "a1 04 62c328" status: "InvalidText" k: 2).
+  out := out push: (unprotected name: "an indefinite string" profile: "Loose" line: "a1 04 5f 4131 ff" status: "Unsupported" k: 2).
+  out := out push: (unprotected name: "a long float" profile: "Canonical" line: "a1 04 fb3ff8000000000000" status: "NotMinimal" k: 2).
+  ret out.
+].
+
+checkCalls x: i32 -> List[Text] [
+  media := text plain: (mediaText x: 0).
+  usual := "a2 01 27 03 " append: media.
+  other := text plain: "application/other".
+  longer := text plain: "application/examples".
+  out := List empty: Text.
+  out := out push: (checked name: "the profile's header" profile: "Canonical" content: "Media" line: usual status: "Ok" k: 0).
+  out := out push: (checked name: "the algorithm alone" profile: "Canonical" content: "NoContent" line: "a1 01 27" status: "Ok" k: 0).
+  out := out push: (checked name: "content format 0" profile: "Canonical" content: "Zero" line: "a2 01 27 03 00" status: "Ok" k: 0).
+  out := out push: (checked name: "content format 65535" profile: "Canonical" content: "Big" line: "a2 01 27 03 19ffff" status: "Ok" k: 0).
+  out := out push: (checked name: "the other order" profile: "Strict" content: "Zero" line: "a2 03 00 01 27" status: "Ok" k: 0).
+  out := out push: (checked name: "ES256" profile: "Canonical" content: "Media" line: ("a2 01 26 03 " append: media) status: "WrongAlgorithm" k: 2).
+  out := out push: (checked name: "algorithm 8" profile: "Canonical" content: "NoContent" line: "a1 01 08" status: "WrongAlgorithm" k: 2).
+  out := out push: (checked name: "algorithm as text" profile: "Canonical" content: "NoContent" line: "a1 01 654564445341" status: "WrongAlgorithm" k: 2).
+  out := out push: (checked name: "algorithm as an array" profile: "Canonical" content: "NoContent" line: "a1 01 81 27" status: "WrongAlgorithm" k: 2).
+  out := out push: (checked name: "algorithm of 64 bits" profile: "Canonical" content: "NoContent" line: "a1 01 3bffffffffffffffff" status: "WrongAlgorithm" k: 2).
+  out := out push: (checked name: "another media type" profile: "Canonical" content: "Media" line: ("a2 01 27 03 " append: other) status: "WrongContent" k: 4).
+  out := out push: (checked name: "a longer media type" profile: "Canonical" content: "Media" line: ("a2 01 27 03 " append: longer) status: "WrongContent" k: 4).
+  out := out push: (checked name: "a media type as bytes" profile: "Canonical" content: "Media" line: "a2 01 27 03 4161" status: "WrongContent" k: 4).
+  out := out push: (checked name: "a number for a media type" profile: "Canonical" content: "Media" line: "a2 01 27 03 00" status: "WrongContent" k: 4).
+  out := out push: (checked name: "a media type for a number" profile: "Canonical" content: "Zero" line: usual status: "WrongContent" k: 4).
+  out := out push: (checked name: "another number" profile: "Canonical" content: "Zero" line: "a2 01 27 03 01" status: "WrongContent" k: 4).
+  out := out push: (checked name: "no bytes" profile: "Canonical" content: "NoContent" line: "" status: "MissingHeader" k: 0).
+  out := out push: (checked name: "an empty map" profile: "Canonical" content: "NoContent" line: "a0" status: "MissingHeader" k: 0).
+  out := out push: (checked name: "no content type" profile: "Canonical" content: "Media" line: "a1 01 27" status: "MissingHeader" k: 0).
+  out := out push: (checked name: "no algorithm" profile: "Canonical" content: "Zero" line: "a1 03 00" status: "MissingHeader" k: 0).
+  out := out push: (checked name: "an unexpected content type" profile: "Canonical" content: "NoContent" line: "a2 01 27 03 00" status: "ExtraHeader" k: 3).
+  out := out push: (checked name: "a key identifier" profile: "Canonical" content: "Zero" line: "a3 01 27 03 00 04 423131" status: "ExtraHeader" k: 5).
+  out := out push: (checked name: "critical headers" profile: "Canonical" content: "NoContent" line: "a2 01 27 02 81 04" status: "ExtraHeader" k: 3).
+  out := out push: (checked name: "a text label" profile: "Canonical" content: "NoContent" line: "a2 01 27 6161 00" status: "ExtraHeader" k: 3).
+  out := out push: (checked name: "a label of 64 bits" profile: "Canonical" content: "NoContent" line: "a2 01 27 1bffffffffffffffff 00" status: "ExtraHeader" k: 3).
+  out := out push: (checked name: "algorithm twice" profile: "Strict" content: "NoContent" line: "a2 01 27 01 27" status: "DuplicateKey" k: 3).
+  out := out push: (checked name: "content twice" profile: "Strict" content: "Zero" line: "a3 01 27 03 00 03 00" status: "DuplicateKey" k: 5).
+  out := out push: (checked name: "not a map" profile: "Canonical" content: "NoContent" line: "01" status: "WrongType" k: 0).
+  out := out push: (checked name: "cut short" profile: "Canonical" content: "NoContent" line: "a2 01 27" status: "Truncated" k: 3).
+  out := out push: (checked name: "cut before the value" profile: "Canonical" content: "NoContent" line: "a1 01" status: "Truncated" k: 2).
+  out := out push: (checked name: "bytes after the map" profile: "Canonical" content: "NoContent" line: "a1 01 27 00" status: "Trailing" k: 3).
+  ret out.
+].
+
+writeCalls x: i32 -> List[Text] [
+  out := List empty: Text.
+  (#( 0, 23, 24, 255, 256, 65535, 65536 )) forEach: [ :n |
+    out := out push: (written algorithm: (n as: i64) content: "Expect.NoContent, 0" media: "" value: "").
+    out := out push: (written algorithm: ((0 as: i64) - 1) - (n as: i64) content: "Expect.NoContent, 0" media: "" value: "").
+    out := out push: (written algorithm: (0 as: i64) - 19 content: ("COSE.Format, " append: (Text from: n)) media: "" value: (int value: (n as: i64))).
+  ].
+  wide := (((List empty: i64) push: 4294967295) push: 4294967296) push: 9223372036854775807.
+  wide forEach: [ :n |
+    out := out push: (written algorithm: n content: ("COSE.Format, " append: (Text from: n)) media: "" value: (int value: n)).
+  ].
+  ;; media types of 3, 23, 24, 255 and 256 bytes
+  (#( 3, 23, 24, 255, 256 )) forEach: [ :n |
+    name := "a/".
+    [ (name size) < n ] whileTrue: [ name := name append: "b" ].
+    out := out push: (written algorithm: (0 as: i64) - 8 content: "COSE.Media, 0" media: name value: (text plain: name)).
+  ].
+  out := out push: (written algorithm: (0 as: i64) - 8 content: "COSE.Media, 0" media: "text/plain; charset=utf-8" value: (text plain: "text/plain; charset=utf-8")).
+  ret out.
+].
+
+signCalls x: i32 -> List[Text] [
+  out := List empty: Text.
+  (#( (header x: 0), "", "a0", "b800", "a10127", "a0a0" )) forEach: [ :p |
+    (#( 0, 1, 23, 24, 255, 256 )) forEach: [ :n |
+      e := filled n: n.
+      y := filled n: 279 - n.
+      out := out push: (call name: "Signed" of: #( (literal text: p), (literal text: e), (literal text: y),
+        (literal text: (toSign protected: p external: e payload: y)) )).
+    ].
+  ].
+  ;; heads of payloads too long to write out here
+  (#( 0, 23, 24, 255, 256, 65535, 65536, 70000 )) forEach: [ :n |
+    out := out push: (call name: "Long" of: #( (Text from: n), (literal text: (head major: 2 value: (n as: i64))) )).
+  ].
+  ret out.
+].
+
+cutCalls x: i32 -> List[Text] [
+  out := List empty: Text.
+  (#( "84 P a1 04 423131 Y G", "84 P a1 07 83 43a10127 a1 04 423131 43010203 Y G", "84 40 a0 40 G" )) forEach: [ :line |
+    (#( "Canonical", "Strict", "Loose" )) forEach: [ :profile |
+      list := events line: line.
+      spots := (cuts list: list) collect: [ :n | number value: (n as: i64) bytes: 1 ].
+      out := out push: (call name: "Cuts" of: #( ("Expect." append: profile), (literal text: (list join: "")), (literal text: (spots join: "")) )).
+    ].
+  ].
+  ret out.
+].
+
+;; --- the published messages --------------------------------------------------
+
+struct Signing { external: Option[Text] }.
+struct Input { sign0: Signing }.
+struct Between { signing: Text }.
+struct Output { cbor: Text }.
+struct Example { title: Text, fail: Option[bool], input: Input, intermediates: Between, output: Output }.
+struct Source { file: Text, sha256: Text }.
+
+published x: i32 -> List[Source] [
+  out := List empty: Source.
+  (#( "countersign1/signed1-01.json b73b62ee5d5117595e72494774691e265bdef78c15ab7e2d91a85df73597872b",
+      "countersign/signed1-01.json f849eca719211bbdaa6d8f148d92caba037de46780f0d38af09b4001d0bf2655",
+      "countersign/signed1-02.json 4c614f255a100b32aeda2e8ed5d701d9bd0ba432ece7d1148bd72cd0bf08874a",
+      "CWT/A_3.json 9145d0458c7b2bbc733de4f5e3b258d6b1a86c3c3d6b35fe29bf75f95e6b4ec3",
+      "ecdsa-examples/ecdsa-sig-01.json 63698e613fe93501ba1d327d8f4263b4b00a22eda5f5f09e8924f32dd3d746f1",
+      "ecdsa-examples/ecdsa-sig-02.json d97038f2a99ea16ef3cf29d7c813d0fd29f22e4c821e04e719f24f5f4ddd5a92",
+      "ecdsa-examples/ecdsa-sig-03.json 52b940c69bd274b12fbc882d3173f68813b82fd4732bf366937f6f633838a0e4",
+      "ecdsa-examples/ecdsa-sig-04.json df4b2a5d295bdeeae3a5fd3284681ad01a0e7b43355798f5e4775903c2eca98e",
+      "eddsa-examples/eddsa-sig-01.json fc5129133b9c7a892f4fd68b603828552a0e94750b54ce9fd666f2a853b4d543",
+      "eddsa-examples/eddsa-sig-02.json da1a720b57c68ad185483b4c404facf21df3ecd3739b62d21427f739399cdbb9",
+      "hashsig/hsssig-sig-01.json f395a7e1836941ef398f22db9fe0c831034d6d9187747ba632fb92fd76e417f0",
+      "RFC8152/Appendix_C_2_1.json 756b3e8f8dc53d42f2ffb69640757246cf3ec83e492c277a43a57fe11b6cc0fa",
+      "sign1-tests/sign-fail-01.json cb4cad0b8d68bb33e8db82bf33e0aca7d1bbfc03e486752dd87abff6850fa6d1",
+      "sign1-tests/sign-fail-02.json ae40d945b904b92b856b26db3c1c81aa57169b363667283fcc822c8aa06bf069",
+      "sign1-tests/sign-fail-03.json 0f0f2eedaa4274bdb4934bc19df53b78d85820dee29c1dea0cf99e06daf3a5f5",
+      "sign1-tests/sign-fail-04.json 4cc4ce329750d723e1cd17c4d1ef92aeabe723386d045c2ca7275b0ff542153a",
+      "sign1-tests/sign-fail-06.json ba93671b1fc937535dfe8d6f0051aad5a27bbd54522b5b605c24d697a12ef3f6",
+      "sign1-tests/sign-fail-07.json ff887d921633c8a05737aac4312a7e074858ff848d6b06e85b27c312ebeb48a0",
+      "sign1-tests/sign-pass-01.json d3b0fb02f6ef8cfa2b69f22c4467d437f58da8943af4d5439225fb67641f6fe8",
+      "sign1-tests/sign-pass-02.json 503690ab89d97daa2e22808f2248c4934cef0f747799625e7687dd6b14f858c3",
+      "sign1-tests/sign-pass-03.json 509d60bde2cba0b8ef1e4b06b85b5d00fea4e5ced2026e607fa76f99b83eb7f2" )) forEach: [ :line |
+    words := split text: line on: " ".
+    out := out push: Source { file: (words at: 0), sha256: (words at: 1) }.
+  ].
+  ret out.
+].
+
+publishedCalls tests: Path -> Result[List[Text]] [
+  out := List empty: Text.
+  (published x: 0) forEach: [ :source |
+    file := try readFileOctets root: tests relativePath: ("vectors/cose-wg/" append: (source file)) maxBytes: 1MiB.
+    ((((file content) sha256) hex) = (source sha256))
+      ifFalse: [ ret Fail { err: (problem why: ((source file) append: " is not the recorded file")) } ].
+    plain := try Text fromUtf8: (file content).
+    ;; a field cannot begin with a capital
+    plain := plain replace: "\"ToBeSign_hex\"" with: "\"signing\"".
+    example := try Json decode: plain as: Example.
+    cbor := lower text: ((example output) cbor).
+    wanted := lower text: ((example intermediates) signing).
+    external := (((example input) sign0) external) ifSome: [ :e | lower text: e ] ifNone: [ "" ].
+    data := octets hex: cbor.
+    ;; a tag, one byte or three, or none
+    first := data at: 0.
+    tag := (first = 132) ifTrue: [ 0 ] ifFalse: [ (first = 210) ifTrue: [ 1 ] ifFalse: [ 3 ] ].
+    ends := List empty: i32.
+    at := tag + 1.
+    (#( 0, 1, 2, 3 )) forEach: [ :k | at := itemEnd data: data at: at. ends := ends push: at ].
+    strings := List empty: Text.
+    (#( 0, 2, 3 )) forEach: [ :k |
+      from := (k = 0) ifTrue: [ tag + 1 ] ifFalse: [ ends at: k - 1 ].
+      low := (data at: from) - 64.
+      lead := (low < 24) ifTrue: [ 1 ] ifFalse: [ (low = 24) ifTrue: [ 2 ] ifFalse: [ 3 ] ].
+      strings := strings push: (part data: data from: from + lead to: (ends at: k)).
+    ].
+    map := part data: data from: (ends at: 0) to: (ends at: 1).
+    rebuilt := (part data: data from: 0 to: tag) append:
+      (message protected: (strings at: 0) unprotected: map payload: (strings at: 1) signature: (strings at: 2)).
+    (rebuilt = cbor) ifFalse: [ ret Fail { err: (problem why: ("the model does not rebuild " append: (source file))) } ].
+    signing := toSign protected: (strings at: 0) external: external payload: (strings at: 1).
+    failing := (example fail) ifSome: [ :f | f ] ifNone: [ false ].
+    ;; A failing example was signed over other bytes, except the one whose tag is wrong.
+    changed := failing & (tag != 3).
+    ((signing = wanted) != changed) ifFalse: [ ret Fail { err: (problem why: ("the model's bytes to sign are not those of " append: (source file))) } ].
+    out := out push: (call name: "Published" of: #( (literal text: ((source file) replace: ".json" with: "")), (literal text: cbor),
+      (decimal n: tag), (decimal n: (size hex: (strings at: 2))), (literal text: external), (literal text: wanted),
+      (changed ifTrue: [ "TRUE" ] ifFalse: [ "FALSE" ]) )).
+  ].
+  ret Ok { v: out }.
+].
+
+rendered tests: Path -> Result[Text] [
+  known := try publishedCalls tests: tests.
+  body := (procedure name: "Examples" calls: known) append: (procedure name: "Whole" calls: (goodCalls x: 0)).
+  body := body append: (procedure name: "Shapes" calls: (shapeCalls x: 0)).
+  body := body append: (procedure name: "Headers" calls: (headerCalls x: 0)).
+  body := body append: (procedure name: "Profiles" calls: (checkCalls x: 0)).
+  body := body append: (procedure name: "Writing" calls: (writeCalls x: 0)).
+  body := body append: (procedure name: "Signing" calls: (signCalls x: 0)).
+  body := body append: (procedure name: "Truncation" calls: (cutCalls x: 0)).
+  run := "PROCEDURE Run*;\nBEGIN\n  Examples; Whole; Shapes; Headers; Profiles; Writing; Signing; Truncation\nEND Run;\n\nEND Cases.\n".
+  ret Ok { v: ((template x: 0) append: (qualified text: body)) append: run }.
+].
+
+;; --- entries -----------------------------------------------------------------
+
+target x: i32 -> Text [ ret "src/Cases.ob". ].
+
+export check tests: Path -> Result[Text] [
+  wanted := try rendered tests: tests.
+  file := try readFileOctets root: tests relativePath: (target x: 0) maxBytes: 16MiB.
+  held := try Text fromUtf8: (file content).
+  (held = wanted) ifFalse: [ ret Fail { err: (problem why: "stale: src/Cases.ob") } ].
+  ret Ok { v: "src/Cases.ob is current" }.
+].
+
+export write tests: Path -> Result[Text] [
+  wanted := try rendered tests: tests.
+  state := try observePath root: tests relativePath: (target x: 0).
+  ((state kind) != #Missing) ifTrue: [
+    try removeTree root: tests relativePath: (target x: 0) maxEntries: 1 maxDepth: 1.
+  ].
+  try createFileOctets root: tests relativePath: (target x: 0) content: (Octets fromUtf8: wanted) mode: 420.
+  ret Ok { v: "wrote src/Cases.ob" }.
+].

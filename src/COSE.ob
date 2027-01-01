@@ -1,0 +1,623 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Read and write the framing of signed messages: COSE_Sign1 (RFC 9052),
+    without a tag, in arrays you own. Nothing here allocates, and nothing
+    here checks a signature: these procedures find it, and give the exact
+    bytes it has to be checked against. *)
+MODULE COSE;
+(* A COSE_Sign1 is a CBOR array of four: a byte string that holds the encoded
+   protected header, the unprotected header map, the payload and the
+   signature. The signature covers not that array but another, the
+   Sig_structure, built from the protected bytes, external data and the
+   payload.
+
+   CBOR does all the decoding and encoding. What a message may look like
+   beyond that is the caller's Profile.
+
+   Aliasing, for the whole module. Structured value parameters are borrows,
+   so an input is read while an output is written. Inputs may be the same
+   array or overlap, and nothing here writes an input. An output array may
+   hold an input only where that call writes nothing: before dst[used], or
+   past the bytes written. Every VAR parameter of a call must be a variable
+   of its own, and scratch must share no byte with the message. *)
+IMPORT Bytes, Buf, CBOR, U := Bits.U64, UTF8 := Text.UTF8;
+
+CONST
+  (* Statuses. The first group is CBOR's, with CBOR's values. *)
+  Ok* = CBOR.Ok;
+  Truncated* = CBOR.Truncated;          (* the bytes end inside an item *)
+  Malformed* = CBOR.Malformed;          (* not CBOR *)
+  Unsupported* = CBOR.Unsupported;      (* CBOR that the profile's policy excludes *)
+  TooLarge* = CBOR.TooLarge;            (* a string, item or label beyond the profile's limits *)
+  TooDeep* = CBOR.TooDeep;              (* nesting beyond them *)
+  TooMany* = CBOR.TooMany;              (* more items than they allow *)
+  InvalidText* = CBOR.InvalidText;      (* a text string that is not UTF-8 *)
+  NotMinimal* = CBOR.NotMinimal;        (* a longer encoding than needed *)
+  OutOfOrder* = CBOR.OutOfOrder;        (* map keys out of deterministic order *)
+  DuplicateKey* = CBOR.DuplicateKey;    (* a label twice in one map *)
+  Trailing* = CBOR.Trailing;            (* bytes after the item *)
+  NoSpace* = CBOR.NoSpace;              (* dst is too short; nothing written *)
+  InvalidArgument* = CBOR.InvalidArgument;  (* a profile or value that cannot be used *)
+  InvalidRange* = CBOR.InvalidRange;    (* used, or a range, outside its array *)
+
+  (* COSE's own. They start clear of CBOR's. *)
+  Tagged* = 32;           (* a CBOR tag before the array *)
+  NotSign1* = 33;         (* not an array of four *)
+  WrongType* = 34;        (* an element, or the protected header, of another type *)
+  Detached* = 35;         (* null in place of the payload *)
+  SignatureLength* = 36;  (* a signature field of another length than the profile's *)
+  BadLabel* = 37;         (* a header label that is neither an integer nor text *)
+  SharedLabel* = 38;      (* one label in both header maps *)
+  NotBare* = 39;          (* an unprotected header where the profile wants none *)
+  WrongAlgorithm* = 40;   (* another algorithm than the profile's *)
+  WrongContent* = 41;     (* another content type than the profile's *)
+  MissingHeader* = 42;    (* no algorithm, or no content type, in the protected header *)
+  ExtraHeader* = 43;      (* a protected header parameter the profile does not have *)
+  ShortScratch* = 44;     (* scratch is shorter than Scratch(profile) *)
+
+  (** Algorithm identifiers for Ed25519: the one of RFC 9053, which Ed448
+      shares, and the one of RFC 9864, which means Ed25519 alone. *)
+  EdDSA* = -8; Ed25519* = -19;
+  (** The bytes of an Ed25519 signature. RFC 8032 section 5.1.6 *)
+  Ed25519Bytes* = 64;
+
+  (* What Profile.content says of the content type in the protected header. *)
+  NoContent* = 0;         (* there is none *)
+  Format* = 1;            (* the CoAP Content-Format number in Profile.format *)
+  Media* = 2;             (* the media type passed beside the profile *)
+
+  (* What Defaults starts from. LIMITS.md#defaults *)
+  DefaultDepth* = 8; DefaultItems* = 256; DefaultKeys* = 64;
+
+  AlgorithmLabel = 1; ContentLabel = 3;
+  ByteMajor = 2; TextMajor = 3;
+  Head = 9;               (* the longest CBOR head. LIMITS.md#rfc-8949-head *)
+
+TYPE
+  (** The messages a caller deals in. algorithm: the value of the protected
+      algorithm header. signature: the exact bytes of a signature. content,
+      format: which content type the protected header carries. bare: the
+      unprotected map must be empty. limits: how much, and which encodings,
+      are accepted, as CBOR.Limits describes; CBOR.Indefinite and
+      CBOR.Sequence cannot be used. *)
+  Profile* = RECORD
+    algorithm*: INTEGER;
+    signature*: INTEGER;
+    content*, format*: INTEGER;
+    bare*: BOOLEAN;
+    limits*: CBOR.Limits
+  END;
+
+  (** Where the parts of a message are, as ranges of the array it was parsed
+      from. protected, payload and signature are the contents of their byte
+      strings; unprotected is the whole encoded map. *)
+  Sign1* = RECORD
+    protected*, unprotected*, payload*, signature*: Bytes.Range
+  END;
+
+  (** Extend it with whatever takes in the bytes to sign, such as the state
+      of a hash. *)
+  Sink* = RECORD END;
+
+  (** Takes the next bytes to sign. part is the caller's own memory, or a few
+      bytes that are gone after the call. *)
+  Take* = PROCEDURE (VAR sink: Sink; part: ARRAY OF BYTE);
+
+  (* One CBOR item being read, whole, from data[left]. *)
+  Cursor = RECORD
+    reader: CBOR.Reader;
+    keys: CBOR.KeyCheck;
+    left: Bytes.Range;
+    base: INTEGER;        (* where in data the item starts *)
+    keyed: BOOLEAN
+  END;
+
+  (* The bytes of a Sig_structure that are not the caller's: up to the
+     protected bytes, up to the external data and up to the payload. *)
+  Frames = RECORD
+    bytes: ARRAY 2 + 10 + 3 * Head OF BYTE;  (* LIMITS.md#sig-structure *)
+    protectedEnd, externalEnd, payloadEnd: INTEGER
+  END;
+
+(** A profile for the algorithm with signatures of that many bytes: no
+    content type, any unprotected headers, and only the deterministic
+    encoding of RFC 8949 section 4.2.1. Change any field afterwards. *)
+PROCEDURE Defaults*(VAR profile: Profile; algorithm, signature: INTEGER);
+BEGIN
+  profile.algorithm := algorithm; profile.signature := signature;
+  profile.content := NoContent; profile.format := 0; profile.bare := FALSE;
+  CBOR.Canonical(profile.limits);
+  profile.limits.depth := DefaultDepth; profile.limits.items := DefaultItems;
+  profile.limits.keys := DefaultKeys;
+  (* the message is already in the caller's memory *)
+  profile.limits.payload := CBOR.MaxRoot; profile.limits.root := CBOR.MaxRoot
+END Defaults;
+
+(** Whether these procedures can work with the profile. *)
+PROCEDURE ValidProfile*(profile: Profile): BOOLEAN;
+BEGIN
+  RETURN (profile.signature >= 0) & (profile.format >= 0)
+         & (profile.content >= NoContent) & (profile.content <= Media)
+         & CBOR.ValidLimits(profile.limits)
+         & (profile.limits.policy * {CBOR.Indefinite, CBOR.Sequence} = {})
+END ValidProfile;
+
+(** The scratch bytes Parse and WriteSign1 need for the profile: 0 unless its
+    policy has CBOR.Deterministic. Valid profiles only. *)
+PROCEDURE Scratch*(profile: Profile): INTEGER;
+BEGIN RETURN CBOR.KeyScratch(profile.limits) END Scratch;
+
+PROCEDURE Usable(profile: Profile; scratch: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~ValidProfile(profile) THEN status := InvalidArgument
+  ELSIF scratch < Scratch(profile) THEN status := ShortScratch
+  ELSE status := Ok
+  END
+  RETURN status
+END Usable;
+
+PROCEDURE Open(VAR c: Cursor; limits: CBOR.Limits; scratch: ARRAY OF BYTE; part: Bytes.Range);
+VAR ok: BOOLEAN;
+BEGIN
+  c.left := part; c.base := part.start;
+  c.keyed := CBOR.Deterministic IN limits.policy;
+  IF c.keyed THEN ok := CBOR.ResetKeyed(c.reader, c.keys, scratch, limits)
+  ELSE ok := CBOR.Reset(c.reader, limits)
+  END;
+  ASSERT(ok)
+END Open;
+
+(* The next event: CBOR.Ready, CBOR.End, or a refusal at Position. *)
+PROCEDURE Step(VAR c: Cursor; VAR scratch: ARRAY OF BYTE; data: ARRAY OF BYTE;
+               VAR ev: CBOR.Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF c.keyed THEN status := CBOR.NextKeyed(c.reader, c.keys, scratch, data, c.left, TRUE, ev)
+  ELSE status := CBOR.Next(c.reader, data, c.left, TRUE, ev)
+  END
+  RETURN status
+END Step;
+
+PROCEDURE Position(c: Cursor): INTEGER;
+BEGIN RETURN c.base + CBOR.ErrorAt(c.reader) END Position;
+
+(* Limits for reading again what was already accepted, perhaps under others:
+   none that could stop it. *)
+PROCEDURE Again(limits: CBOR.Limits; VAR plain: CBOR.Limits);
+BEGIN
+  plain.policy := limits.policy - {CBOR.Deterministic, CBOR.LengthFirst};
+  plain.depth := CBOR.MaxDepth; plain.items := CBOR.MaxItems;
+  plain.payload := CBOR.MaxRoot; plain.root := CBOR.MaxRoot; plain.keys := CBOR.MaxKeys
+END Again;
+
+(* Whether two integer or text labels, in data and in other, are the same. *)
+PROCEDURE SameLabel(data: ARRAY OF BYTE; a: CBOR.Event; other: ARRAY OF BYTE; b: CBOR.Event): BOOLEAN;
+VAR same, ok: BOOLEAN;
+BEGIN
+  same := a.kind = b.kind;
+  IF same THEN
+    IF a.kind = CBOR.TextString THEN
+      ok := Bytes.EqualRange(data, a.payload, other, b.payload, same); ASSERT(ok)
+    ELSE same := a.arg = b.arg
+    END
+  END
+  RETURN same
+END SameLabel;
+
+(* Whether the header map in data[part], already accepted up to before, has
+   the label there: an event read from other. *)
+PROCEDURE Holds(data: ARRAY OF BYTE; part: Bytes.Range; before: INTEGER; limits: CBOR.Limits;
+                other: ARRAY OF BYTE; label: CBOR.Event): BOOLEAN;
+VAR c: Cursor; plain: CBOR.Limits; ev: CBOR.Event; none: ARRAY 1 OF BYTE;
+    found, isLabel: BOOLEAN; status: INTEGER;
+BEGIN
+  found := FALSE; isLabel := FALSE;
+  IF part.count > 0 THEN
+    Again(limits, plain); Open(c, plain, none, part);
+    status := Step(c, none, data, ev);
+    WHILE (status = CBOR.Ready) & ~found & (c.left.start < before) DO
+      status := Step(c, none, data, ev);
+      IF (status = CBOR.Ready) & (ev.depth = 1) THEN
+        isLabel := ~isLabel;
+        found := isLabel & SameLabel(data, ev, other, label)
+      END
+    END
+  END
+  RETURN found
+END Holds;
+
+(* Check the header map in data[part]: one map that keeps to the limits, whose
+   labels are integers or text and appear once. No bytes at all are a map
+   without parameters (RFC 9052 section 3). A label is refused as well when
+   the map in outer[others] has it. On a refusal at is where, in data. *)
+PROCEDURE CheckMap(data: ARRAY OF BYTE; part: Bytes.Range; limits: CBOR.Limits;
+                   VAR scratch: ARRAY OF BYTE;
+                   outer: ARRAY OF BYTE; others: Bytes.Range; VAR at: INTEGER): INTEGER;
+VAR c: Cursor; ev: CBOR.Event; status: INTEGER; isLabel: BOOLEAN;
+BEGIN
+  status := CBOR.End; isLabel := FALSE;
+  IF part.count > 0 THEN
+    Open(c, limits, scratch, part);
+    status := Step(c, scratch, data, ev);
+    IF (status = CBOR.Ready) & (ev.kind # CBOR.Map) THEN status := WrongType; at := part.start
+    ELSIF status # CBOR.Ready THEN at := Position(c)
+    END;
+    WHILE status = CBOR.Ready DO
+      status := Step(c, scratch, data, ev);
+      IF status = CBOR.Ready THEN
+        IF ev.depth = 1 THEN
+          isLabel := ~isLabel;
+          IF isLabel THEN
+            at := ev.head.start;
+            IF (ev.kind # CBOR.Unsigned) & (ev.kind # CBOR.Negative) & (ev.kind # CBOR.TextString) THEN
+              status := BadLabel
+            ELSIF ~c.keyed & Holds(data, part, at, limits, data, ev) THEN status := DuplicateKey
+            ELSIF Holds(outer, others, others.start + others.count, limits, data, ev) THEN
+              status := SharedLabel
+            END
+          END
+        END
+      ELSIF status # CBOR.End THEN at := Position(c)
+      END
+    END
+  END;
+  IF status = CBOR.End THEN status := Ok END
+  RETURN status
+END CheckMap;
+
+(* Read the array of four and find its parts, checking each as it comes. *)
+PROCEDURE Shape(message: ARRAY OF BYTE; profile: Profile; VAR scratch: ARRAY OF BYTE;
+                VAR found: Sign1; VAR at: INTEGER): INTEGER;
+VAR c: Cursor; ev: CBOR.Event; whole: Bytes.Range; status, element: INTEGER;
+BEGIN
+  whole.start := 0; whole.count := LEN(message); element := 0;
+  Open(c, profile.limits, scratch, whole);
+  status := Step(c, scratch, message, ev);
+  IF status = CBOR.Ready THEN
+    at := 0;
+    IF ev.kind = CBOR.Tag THEN status := Tagged
+    ELSIF (ev.kind # CBOR.Array) OR (ev.arg # U.FromWord(4)) THEN status := NotSign1
+    END
+  ELSE at := Position(c)
+  END;
+  WHILE status = CBOR.Ready DO
+    status := Step(c, scratch, message, ev);
+    IF status = CBOR.Ready THEN
+      IF ev.depth = 1 THEN
+        at := ev.head.start;
+        IF element = 0 THEN
+          IF ev.kind = CBOR.ByteString THEN found.protected := ev.payload ELSE status := WrongType END
+        ELSIF element = 1 THEN
+          found.unprotected.start := at;
+          IF ev.kind # CBOR.Map THEN status := WrongType
+          ELSIF profile.bare & (ev.arg # U.FromWord(0)) THEN status := NotBare
+          END
+        ELSIF element = 2 THEN
+          found.unprotected.count := at - found.unprotected.start;
+          IF ev.kind = CBOR.ByteString THEN found.payload := ev.payload
+          ELSIF ev.kind = CBOR.Null THEN status := Detached
+          ELSE status := WrongType
+          END
+        ELSE
+          IF ev.kind # CBOR.ByteString THEN status := WrongType
+          ELSIF ev.payload.count # profile.signature THEN status := SignatureLength
+          ELSE found.signature := ev.payload
+          END
+        END;
+        INC(element)
+      END
+    ELSIF status # CBOR.End THEN at := Position(c)
+    END
+  END;
+  IF status = CBOR.End THEN status := Ok END
+  RETURN status
+END Shape;
+
+(** Find the parts of the COSE_Sign1 that is the whole of message. On Ok item
+    has them, and both header maps are well formed: their labels are integers
+    or text, and none appears twice. Any other status leaves item as it was,
+    and errorAt is where in message the refusal is, or -1 if a parameter is
+    to blame. The array is read first, from left to right, then the
+    protected header, then the labels of the unprotected one.
+
+    Ok says nothing about who wrote the message: the signature is found, not
+    checked. scratch needs Scratch(profile) bytes and keeps nothing. *)
+PROCEDURE Parse*(message: ARRAY OF BYTE; profile: Profile; VAR scratch: ARRAY OF BYTE;
+                 VAR item: Sign1; VAR errorAt: INTEGER): INTEGER;
+VAR found: Sign1; none: Bytes.Range; status, at: INTEGER;
+BEGIN
+  at := -1; status := Usable(profile, LEN(scratch));
+  IF status = Ok THEN
+    status := Shape(message, profile, scratch, found, at);
+    IF status = Ok THEN
+      none.start := 0; none.count := 0;
+      status := CheckMap(message, found.protected, profile.limits, scratch, message, none, at)
+    END;
+    IF status = Ok THEN
+      status := CheckMap(message, found.unprotected, profile.limits, scratch, message, found.protected, at)
+    END;
+    IF status = Ok THEN item := found; at := -1 END
+  END;
+  errorAt := at
+  RETURN status
+END Parse;
+
+(* A media type as RFC 9052 section 3.1 asks: type/subtype, UTF-8, and no
+   white space around it. *)
+PROCEDURE MediaType(text: ARRAY OF BYTE): BOOLEAN;
+VAR slash, at: INTEGER; whole: Bytes.Range;
+BEGIN
+  slash := Bytes.FindByte(text, ORD("/")); whole.start := 0; whole.count := LEN(text)
+  RETURN (slash > 0) & (slash < LEN(text) - 1)
+         & (text[0] > ORD(" ")) & (text[LEN(text) - 1] > ORD(" "))
+         & (UTF8.Validate(text, whole, at) = UTF8.Ok)
+END MediaType;
+
+PROCEDURE ValidContent(profile: Profile; mediaType: ARRAY OF BYTE): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF profile.content = Media THEN ok := MediaType(mediaType) ELSE ok := LEN(mediaType) = 0 END
+  RETURN ok
+END ValidContent;
+
+(* Whether ev, read from data, is the profile's content type. *)
+PROCEDURE SameContent(data: ARRAY OF BYTE; ev: CBOR.Event; profile: Profile;
+                      mediaType: ARRAY OF BYTE): BOOLEAN;
+VAR same: BOOLEAN; number: INTEGER;
+BEGIN
+  IF profile.content = Media THEN
+    same := (ev.kind = CBOR.TextString)
+            & Bytes.Equal(WINDOW(data, ev.payload.start, ev.payload.count), mediaType)
+  ELSE same := CBOR.AsInt(ev, number) & (number = profile.format)
+  END
+  RETURN same
+END SameContent;
+
+(** Check that the protected header of a parsed message is the profile's: its
+    algorithm, its content type if it has one, and nothing else. mediaType is
+    that content type when profile.content is Media, and empty otherwise. On a
+    refusal errorAt is where in message, or -1 if a parameter is to blame. *)
+PROCEDURE CheckProtected*(message: ARRAY OF BYTE; item: Sign1; profile: Profile;
+                          mediaType: ARRAY OF BYTE; VAR errorAt: INTEGER): INTEGER;
+VAR c: Cursor; plain: CBOR.Limits; ev: CBOR.Event; none: ARRAY 1 OF BYTE;
+    status, at, label: INTEGER; algorithm, content: BOOLEAN;
+BEGIN
+  at := -1;
+  IF ~ValidProfile(profile) OR ~ValidContent(profile, mediaType) THEN status := InvalidArgument
+  ELSIF ~Bytes.ValidRange(LEN(message), item.protected.start, item.protected.count) THEN
+    status := InvalidRange
+  ELSE
+    algorithm := FALSE; content := FALSE; status := CBOR.End;
+    IF item.protected.count > 0 THEN
+      Again(profile.limits, plain); Open(c, plain, none, item.protected);
+      status := Step(c, none, message, ev);
+      IF (status = CBOR.Ready) & (ev.kind # CBOR.Map) THEN
+        status := WrongType; at := item.protected.start
+      END;
+      WHILE status = CBOR.Ready DO
+        status := Step(c, none, message, ev);
+        IF status = CBOR.Ready THEN
+          at := ev.head.start;
+          IF ~CBOR.AsInt(ev, label) THEN status := ExtraHeader
+          ELSIF (label = AlgorithmLabel) & algorithm OR (label = ContentLabel) & content THEN
+            status := DuplicateKey
+          ELSIF (label = AlgorithmLabel) OR (label = ContentLabel) & (profile.content # NoContent) THEN
+            status := Step(c, none, message, ev);
+            IF status = CBOR.Ready THEN
+              at := ev.head.start;
+              IF label = AlgorithmLabel THEN
+                algorithm := TRUE;
+                IF ~CBOR.AsInt(ev, label) OR (label # profile.algorithm) THEN status := WrongAlgorithm END
+              ELSE
+                content := TRUE;
+                IF ~SameContent(message, ev, profile, mediaType) THEN status := WrongContent END
+              END
+            END
+          ELSE status := ExtraHeader
+          END
+        END
+      END;
+      IF (status # CBOR.End) & (CBOR.ErrorAt(c.reader) >= 0) THEN at := Position(c) END
+    END;
+    IF status = CBOR.End THEN
+      IF algorithm & (content = (profile.content # NoContent)) THEN status := Ok; at := -1
+      ELSE status := MissingHeader; at := item.protected.start
+      END
+    END
+  END;
+  errorAt := at
+  RETURN status
+END CheckProtected;
+
+(** Append to dst[used ..] the protected header of the profile, in
+    deterministic encoding: the bytes WriteSign1, WriteToSign and FeedToSign
+    take as protected. mediaType is as in CheckProtected. *)
+PROCEDURE WriteProtected*(profile: Profile; mediaType: ARRAY OF BYTE;
+                          VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR lead: ARRAY 3 + 2 * Head OF BYTE;  (* all but the text of a media type. LIMITS.md#protected-header *)
+    n, free, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  free := Buf.Available(dst, used);
+  IF ~ValidProfile(profile) OR ~ValidContent(profile, mediaType) THEN status := InvalidArgument
+  ELSIF free < 0 THEN status := InvalidRange
+  ELSE
+    n := 0;
+    IF profile.content = NoContent THEN ok := CBOR.WriteMap(lead, n, 1) = Ok
+    ELSE ok := CBOR.WriteMap(lead, n, 2) = Ok
+    END;
+    ok := ok & (CBOR.WriteInt(lead, n, AlgorithmLabel) = Ok)
+             & (CBOR.WriteInt(lead, n, profile.algorithm) = Ok);
+    IF profile.content # NoContent THEN
+      ok := ok & (CBOR.WriteInt(lead, n, ContentLabel) = Ok);
+      IF profile.content = Format THEN ok := ok & (CBOR.WriteInt(lead, n, profile.format) = Ok)
+      ELSE ok := ok & (CBOR.WriteHead(lead, n, TextMajor, U.FromWord(LEN(mediaType))) = Ok)
+      END
+    END;
+    ASSERT(ok);
+    IF free < n + LEN(mediaType) THEN status := NoSpace
+    ELSE
+      ok := Buf.Append(dst, used, WINDOW(lead, 0, n)) & Buf.Append(dst, used, mediaType);
+      ASSERT(ok); status := Ok
+    END
+  END
+  RETURN status
+END WriteProtected;
+
+(* Whether the encoded protected header has no parameters. *)
+PROCEDURE Empty(protected: ARRAY OF BYTE): BOOLEAN;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; whole: Bytes.Range; empty: BOOLEAN;
+BEGIN
+  empty := LEN(protected) = 0;
+  IF ~empty THEN
+    CBOR.Defaults(limits); whole.start := 0; whole.count := LEN(protected);
+    empty := CBOR.Reset(r, limits) & (CBOR.Next(r, protected, whole, TRUE, ev) = CBOR.Ready)
+             & (ev.kind = CBOR.Map) & ev.complete & (whole.count = 0)
+  END
+  RETURN empty
+END Empty;
+
+(* The frames, and how many of the protected bytes are signed. *)
+PROCEDURE Frame(protected: ARRAY OF BYTE; external, payload: INTEGER; VAR f: Frames): INTEGER;
+VAR n, signed: INTEGER; ok: BOOLEAN; context: Bytes.Range;
+BEGIN
+  (* RFC 9052 section 4.4: without parameters, a zero-length string *)
+  IF Empty(protected) THEN signed := 0 ELSE signed := LEN(protected) END;
+  n := 0; context.start := 0; context.count := LEN("Signature1"::bytes);
+  ok := (CBOR.WriteArray(f.bytes, n, 4) = Ok)
+        & (CBOR.WriteText(f.bytes, n, "Signature1"::bytes, context) = Ok)
+        & (CBOR.WriteHead(f.bytes, n, ByteMajor, U.FromWord(signed)) = Ok);
+  f.protectedEnd := n;
+  ok := ok & (CBOR.WriteHead(f.bytes, n, ByteMajor, U.FromWord(external)) = Ok);
+  f.externalEnd := n;
+  ok := ok & (CBOR.WriteHead(f.bytes, n, ByteMajor, U.FromWord(payload)) = Ok);
+  f.payloadEnd := n;
+  ASSERT(ok)
+  RETURN signed
+END Frame;
+
+(** Give the bytes that a COSE_Sign1 signature covers, in order and in six
+    parts, to take: the Sig_structure of RFC 9052 section 4.4. Nothing is
+    copied but a few bytes of framing, so a payload of any size can go
+    straight into a hash, and calling this again gives the same bytes again.
+
+    protected is the content of the protected byte string, exactly as sent.
+    external is data both sides know and the message does not carry, empty if
+    there is none. The bytes are not checked: use a parsed message's, or
+    those of WriteProtected. *)
+PROCEDURE FeedToSign*(protected, external, payload: ARRAY OF BYTE; take: Take; VAR sink: Sink);
+VAR f: Frames; signed: INTEGER;
+BEGIN
+  signed := Frame(protected, LEN(external), LEN(payload), f);
+  take(sink, WINDOW(f.bytes, 0, f.protectedEnd));
+  take(sink, WINDOW(protected, 0, signed));
+  take(sink, WINDOW(f.bytes, f.protectedEnd, f.externalEnd - f.protectedEnd));
+  take(sink, external);
+  take(sink, WINDOW(f.bytes, f.externalEnd, f.payloadEnd - f.externalEnd));
+  take(sink, payload)
+END FeedToSign;
+
+(** How many bytes WriteToSign writes and FeedToSign gives. *)
+PROCEDURE ToSignSize*(protected, external, payload: ARRAY OF BYTE): INTEGER;
+VAR f: Frames; signed: INTEGER;
+BEGIN
+  signed := Frame(protected, LEN(external), LEN(payload), f)
+  RETURN f.payloadEnd + signed + LEN(external) + LEN(payload)
+END ToSignSize;
+
+(** Append to dst[used ..] the bytes FeedToSign gives, whole or not at all. *)
+PROCEDURE WriteToSign*(protected, external, payload: ARRAY OF BYTE;
+                       VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR f: Frames; signed, free, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  free := Buf.Available(dst, used);
+  signed := Frame(protected, LEN(external), LEN(payload), f);
+  IF free < 0 THEN status := InvalidRange
+  ELSIF free < f.payloadEnd + signed + LEN(external) + LEN(payload) THEN status := NoSpace
+  ELSE
+    ok := Buf.Append(dst, used, WINDOW(f.bytes, 0, f.protectedEnd))
+          & Buf.Append(dst, used, WINDOW(protected, 0, signed))
+          & Buf.Append(dst, used, WINDOW(f.bytes, f.protectedEnd, f.externalEnd - f.protectedEnd))
+          & Buf.Append(dst, used, external)
+          & Buf.Append(dst, used, WINDOW(f.bytes, f.externalEnd, f.payloadEnd - f.externalEnd))
+          & Buf.Append(dst, used, payload);
+    ASSERT(ok); status := Ok
+  END
+  RETURN status
+END WriteToSign;
+
+(* The bytes of a byte string of count bytes, its head included. *)
+PROCEDURE StringSize(count: INTEGER): INTEGER;
+VAR head: ARRAY Head OF BYTE; n: INTEGER; ok: BOOLEAN;
+BEGIN
+  n := 0; ok := CBOR.WriteHead(head, n, ByteMajor, U.FromWord(count)) = Ok; ASSERT(ok)
+  RETURN n + count
+END StringSize;
+
+(** How many bytes WriteSign1 writes for these parts. *)
+PROCEDURE Sign1Size*(protected, unprotected, payload, signature: ARRAY OF BYTE): INTEGER;
+VAR map: INTEGER;
+BEGIN
+  IF LEN(unprotected) = 0 THEN map := 1 ELSE map := LEN(unprotected) END
+  RETURN 1 + StringSize(LEN(protected)) + map + StringSize(LEN(payload)) + StringSize(LEN(signature))
+END Sign1Size;
+
+(* The unprotected map as part of a message: inside the array, beside three
+   strings. *)
+PROCEDURE CheckUnprotected(protected, unprotected: ARRAY OF BYTE; profile: Profile;
+                           VAR scratch: ARRAY OF BYTE): INTEGER;
+VAR inner: CBOR.Limits; map, others: Bytes.Range; status, at: INTEGER;
+BEGIN
+  inner := profile.limits; DEC(inner.depth); DEC(inner.items, 4);
+  map.start := 0; map.count := LEN(unprotected);
+  others.start := 0; others.count := LEN(protected);
+  IF inner.depth < 1 THEN status := TooDeep
+  ELSIF inner.items < 1 THEN status := TooMany
+  ELSIF profile.bare & ~Empty(unprotected) THEN status := NotBare
+  ELSE status := CheckMap(unprotected, map, inner, scratch, protected, others, at)
+  END
+  RETURN status
+END CheckUnprotected;
+
+(** Append to dst[used ..] the COSE_Sign1 of these parts, whole or not at all.
+    protected is the encoded header, as WriteProtected gives it; unprotected
+    is an encoded map, or empty for one without parameters. Parts that Parse
+    would refuse under the same profile are refused here, with one of its
+    statuses. signature comes from the caller, and only its length is checked.
+    scratch is as in Parse. *)
+PROCEDURE WriteSign1*(protected, unprotected, payload, signature: ARRAY OF BYTE;
+                      profile: Profile; VAR scratch: ARRAY OF BYTE;
+                      VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR part, none: Bytes.Range; status, free, size, at: INTEGER; ok: BOOLEAN;
+BEGIN
+  free := Buf.Available(dst, used); status := Usable(profile, LEN(scratch));
+  IF status = Ok THEN
+    size := Sign1Size(protected, unprotected, payload, signature);
+    IF free < 0 THEN status := InvalidRange
+    ELSIF LEN(signature) # profile.signature THEN status := SignatureLength
+    ELSIF (size > profile.limits.root) OR (LEN(protected) > profile.limits.payload)
+          OR (LEN(payload) > profile.limits.payload) OR (LEN(signature) > profile.limits.payload) THEN
+      status := TooLarge
+    END
+  END;
+  IF status = Ok THEN
+    part.start := 0; part.count := LEN(protected); none.start := 0; none.count := 0;
+    status := CheckMap(protected, part, profile.limits, scratch, protected, none, at)
+  END;
+  IF status = Ok THEN status := CheckUnprotected(protected, unprotected, profile, scratch) END;
+  IF (status = Ok) & (free < size) THEN status := NoSpace END;
+  IF status = Ok THEN
+    ok := (CBOR.WriteArray(dst, used, 4) = Ok) & (CBOR.WriteBytes(dst, used, protected, part) = Ok);
+    IF LEN(unprotected) = 0 THEN ok := ok & (CBOR.WriteMap(dst, used, 0) = Ok)
+    ELSE ok := ok & Buf.Append(dst, used, unprotected)
+    END;
+    part.count := LEN(payload);
+    ok := ok & (CBOR.WriteBytes(dst, used, payload, part) = Ok);
+    part.count := LEN(signature);
+    ok := ok & (CBOR.WriteBytes(dst, used, signature, part) = Ok);
+    ASSERT(ok)
+  END
+  RETURN status
+END WriteSign1;
+
+END COSE.

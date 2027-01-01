@@ -1,0 +1,243 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* What has to hold beyond single messages: the caller's limits, refused
+   parameters, arrays that are shared, and every message one byte away from a
+   good one. *)
+MODULE Laws;
+IMPORT Bytes, CBOR, COSE, Check, Expect;
+
+CONST
+  Body = "This is the content."::bytes;
+  Usual = "application/example"::bytes;
+  (* { 4: '11', 7: [[1], {-1: "abc"}] }: 10 events, and 4 deep in a message *)
+  Map = "a20442313107828101a12063616263"::bytes;
+
+VAR
+  message, scratch: ARRAY 1024 OF BYTE; used: INTEGER;
+  tag: ARRAY COSE.Ed25519Bytes OF BYTE;
+  map, header: Check.Data;
+
+(* A message of the usual parts, in message[0 .. used). *)
+PROCEDURE Build(p: COSE.Profile; head: ARRAY OF BYTE);
+BEGIN
+  used := 0; Check.Fill(tag);
+  Check.Same(COSE.WriteSign1(head, WINDOW(map.bytes, 0, map.used), Body, tag, p, scratch, message, used), COSE.Ok,
+             "limits"::bytes, "building the message"::bytes)
+END Build;
+
+(* Reading the message, and writing it, stop with the status and leave
+   everything as it was. The first is at this byte. *)
+PROCEDURE Stopped(p: COSE.Profile; status, at: INTEGER; name: ARRAY OF BYTE);
+VAR item, parts: COSE.Sign1; usual: COSE.Profile; got, n: INTEGER; again: ARRAY 256 OF BYTE;
+BEGIN
+  Expect.Mark(item); got := -77;
+  Check.Same(COSE.Parse(WINDOW(message, 0, used), p, scratch, item, got), status, name, "Parse"::bytes);
+  Check.Same(got, at, name, "errorAt"::bytes);
+  Check.That((status = COSE.Ok) # Expect.Marked(item), name, "item"::bytes);
+  COSE.Defaults(usual, COSE.EdDSA, COSE.Ed25519Bytes);
+  ASSERT(COSE.Parse(WINDOW(message, 0, used), usual, scratch, parts, got) = COSE.Ok);
+  Check.Guard(again); n := 5;
+  Check.Same(COSE.WriteSign1(WINDOW(message, parts.protected.start, parts.protected.count),
+                             WINDOW(message, parts.unprotected.start, parts.unprotected.count),
+                             Body, tag, p, scratch, again, n), status, name, "WriteSign1"::bytes);
+  IF status # COSE.Ok THEN
+    Check.That((n = 5) & Check.Guarded(again), name, "WriteSign1 refused writes nothing"::bytes)
+  END
+END Stopped;
+
+(* Each limit is enough at exactly what the message needs, and refused one
+   below, at the first byte that goes past it. The message is
+   84 | 43 A10127 | map | 54 Body | 5840 tag. *)
+PROCEDURE Limits;
+VAR usual, p: COSE.Profile; head: ARRAY 8 OF BYTE; n: INTEGER;
+BEGIN
+  COSE.Defaults(usual, COSE.EdDSA, COSE.Ed25519Bytes); Check.Decode(Map, map); n := 0;
+  Check.Same(COSE.WriteProtected(usual, ""::bytes, head, n), COSE.Ok, "limits"::bytes, "WriteProtected"::bytes);
+  Build(usual, WINDOW(head, 0, n)); Check.Same(used, 1 + 4 + 15 + 21 + 66, "limits"::bytes, "size"::bytes);
+  p := usual; p.limits.depth := 4; Stopped(p, COSE.Ok, -1, "depth 4"::bytes);
+  p.limits.depth := 3; Stopped(p, COSE.TooDeep, 12, "depth 3"::bytes);
+  p.limits.depth := 1; Stopped(p, COSE.TooDeep, 5, "depth 1"::bytes);
+  p := usual; p.limits.items := 14; Stopped(p, COSE.Ok, -1, "items 14"::bytes);
+  p.limits.items := 13; Stopped(p, COSE.TooMany, 41, "items 13"::bytes);
+  p.limits.items := 5; Stopped(p, COSE.TooMany, 5, "items 5"::bytes);
+  p.limits.items := 4; Stopped(p, COSE.TooMany, 0, "items 4"::bytes);
+  p := usual; p.limits.root := used; Stopped(p, COSE.Ok, -1, "root"::bytes);
+  p.limits.root := used - 1; Stopped(p, COSE.TooLarge, 41, "root less one"::bytes);
+  p := usual; p.limits.payload := 64; Stopped(p, COSE.Ok, -1, "payload 64"::bytes);
+  p.limits.payload := 63; Stopped(p, COSE.TooLarge, 41, "payload 63"::bytes);
+  p.limits.payload := 19; Stopped(p, COSE.TooLarge, 20, "payload 19"::bytes);
+  p.limits.payload := 2; Stopped(p, COSE.TooLarge, 1, "payload 2"::bytes);
+  (* a label of five bytes: 64 and 4 letters *)
+  Check.Decode("a1646162636400"::bytes, map); Build(usual, WINDOW(head, 0, n));
+  p := usual; p.limits.keys := 5; Stopped(p, COSE.Ok, -1, "keys 5"::bytes);
+  p.limits.keys := 4; Stopped(p, COSE.TooLarge, 6, "keys 4"::bytes);
+  (* limits of 7 items and 2 levels leave 3 items and 1 level to the
+     unprotected map. The label it shares is the fourth item of the protected
+     one, which has to be found all the same *)
+  p := usual; p.limits.policy := {CBOR.Strict}; p.limits.items := 7; p.limits.depth := 2;
+  Check.Decode("a10300"::bytes, map); Check.Decode("a201270300"::bytes, header);
+  used := 0;
+  Check.Same(COSE.WriteSign1(WINDOW(header.bytes, 0, header.used), WINDOW(map.bytes, 0, map.used), Body, tag, p,
+                             scratch, message, used), COSE.SharedLabel, "limits"::bytes, "a label in both headers"::bytes)
+END Limits;
+
+(* Every message one byte away from a good one is refused, leaving item, or
+   is another message in the one encoding the profile allows: its parts write
+   it again. *)
+PROCEDURE Neighbours;
+VAR p: COSE.Profile; item: COSE.Sign1; i, v, was, at, n, status, read, stopped, wrong: INTEGER;
+    again: ARRAY 256 OF BYTE; good: BOOLEAN;
+BEGIN
+  COSE.Defaults(p, COSE.EdDSA, COSE.Ed25519Bytes); Check.Decode(Map, map); Check.Decode("a10127"::bytes, header);
+  Build(p, WINDOW(header.bytes, 0, header.used)); read := 0; stopped := 0; wrong := -1;
+  FOR i := 0 TO used - 1 DO
+    was := message[i];
+    FOR v := 0 TO 255 DO
+      message[i] := v; Expect.Mark(item);
+      status := COSE.Parse(WINDOW(message, 0, used), p, scratch, item, at);
+      IF status = COSE.Ok THEN
+        INC(read); n := 0;
+        good := (at = -1)
+          & (COSE.WriteSign1(WINDOW(message, item.protected.start, item.protected.count),
+                             WINDOW(message, item.unprotected.start, item.unprotected.count),
+                             WINDOW(message, item.payload.start, item.payload.count),
+                             WINDOW(message, item.signature.start, item.signature.count),
+                             p, scratch, again, n) = COSE.Ok)
+          & Bytes.Equal(WINDOW(again, 0, n), WINDOW(message, 0, used))
+      ELSE INC(stopped); good := Expect.Marked(item) & (at >= 0) & (at <= used)
+      END;
+      IF ~good & (wrong < 0) THEN wrong := 256 * i + v END
+    END;
+    message[i] := was
+  END;
+  Check.Same(wrong, -1, "neighbours"::bytes, "256 * position + value"::bytes);
+  (* any value will do in the 64 bytes of the signature, in the 20 of the
+     payload and in the 2 of the key identifier *)
+  Check.That(read >= 256 * (64 + 20 + 2), "neighbours"::bytes, "messages accepted"::bytes);
+  Check.That(stopped > 1000, "neighbours"::bytes, "messages refused"::bytes)
+END Neighbours;
+
+(* Inputs may be one array, and an output array may hold inputs before
+   dst[used]: a whole message is made in one array. *)
+PROCEDURE Sharing;
+VAR p: COSE.Profile; item: COSE.Sign1; all, apart: ARRAY 512 OF BYTE; head, n, m, at, start: INTEGER;
+BEGIN
+  COSE.Defaults(p, COSE.EdDSA, COSE.Ed25519Bytes); p.content := COSE.Media;
+  head := 0;
+  Check.Same(COSE.WriteProtected(p, Usual, all, head), COSE.Ok, "sharing"::bytes, "WriteProtected"::bytes);
+  (* one window as the header, the external data and the payload *)
+  n := 0; m := head; Check.Decode("a2012703736170706c69636174696f6e2f6578616d706c65"::bytes, header);
+  Check.Same(COSE.WriteToSign(WINDOW(header.bytes, 0, head), WINDOW(header.bytes, 0, head), WINDOW(header.bytes, 0, head), apart, n),
+             COSE.Ok, "sharing"::bytes, "WriteToSign apart"::bytes);
+  Check.Same(COSE.WriteToSign(WINDOW(all, 0, head), WINDOW(all, 0, head), WINDOW(all, 0, head), all, m),
+             COSE.Ok, "sharing"::bytes, "WriteToSign in one array"::bytes);
+  Check.That(Bytes.Equal(WINDOW(all, head, m - head), WINDOW(apart, 0, n)), "sharing"::bytes, "the bytes to sign"::bytes);
+  (* the message too, with 64 of its own array's bytes for a signature *)
+  n := 0; start := m;
+  Check.Same(COSE.WriteSign1(WINDOW(header.bytes, 0, head), ""::bytes, WINDOW(header.bytes, 0, head), WINDOW(apart, 0, 64),
+                             p, scratch, message, n), COSE.Ok, "sharing"::bytes, "WriteSign1 apart"::bytes);
+  Check.Same(COSE.WriteSign1(WINDOW(all, 0, head), ""::bytes, WINDOW(all, 0, head), WINDOW(all, head, 64),
+                             p, scratch, all, m), COSE.Ok, "sharing"::bytes, "WriteSign1 in one array"::bytes);
+  Check.That(Bytes.Equal(WINDOW(all, start, m - start), WINDOW(message, 0, n)), "sharing"::bytes, "the message"::bytes);
+  (* the media type lies in the output array *)
+  n := m; Check.Same(COSE.WriteProtected(p, WINDOW(all, 5, 19), all, n), COSE.Ok, "sharing"::bytes, "a shared media type"::bytes);
+  Check.That(Bytes.Equal(WINDOW(all, m, n - m), WINDOW(all, 0, head)), "sharing"::bytes, "the header"::bytes);
+  Check.Same(COSE.Parse(WINDOW(all, start, m - start), p, scratch, item, at), COSE.Ok, "sharing"::bytes, "Parse"::bytes);
+  Check.Same(COSE.CheckProtected(WINDOW(all, start, m - start), item, p, WINDOW(all, 5, 19), at), COSE.Ok,
+             "sharing"::bytes, "CheckProtected"::bytes)
+END Sharing;
+
+(* A profile that cannot be used is refused by everything that takes one. *)
+PROCEDURE Unusable(p: COSE.Profile; name: ARRAY OF BYTE);
+VAR item: COSE.Sign1; n, at: INTEGER; out: ARRAY 200 OF BYTE;
+BEGIN
+  Check.That(~COSE.ValidProfile(p), name, "ValidProfile"::bytes);
+  Expect.Mark(item); at := -77;
+  Check.Same(COSE.Parse(WINDOW(message, 0, used), p, scratch, item, at), COSE.InvalidArgument, name, "Parse"::bytes);
+  Check.That(Expect.Marked(item) & (at = -1), name, "Parse changes nothing"::bytes);
+  item.protected.start := 2; item.protected.count := 3; at := -77;
+  Check.Same(COSE.CheckProtected(message, item, p, ""::bytes, at), COSE.InvalidArgument, name, "CheckProtected"::bytes);
+  Check.Same(at, -1, name, "CheckProtected errorAt"::bytes);
+  Check.Guard(out); n := 5;
+  Check.Same(COSE.WriteProtected(p, ""::bytes, out, n), COSE.InvalidArgument, name, "WriteProtected"::bytes);
+  Check.Same(COSE.WriteSign1(""::bytes, ""::bytes, Body, tag, p, scratch, out, n), COSE.InvalidArgument, name, "WriteSign1"::bytes);
+  Check.That((n = 5) & Check.Guarded(out), name, "nothing is written"::bytes)
+END Unusable;
+
+(* This media type is refused by both procedures that take one. *)
+PROCEDURE NoMedia(mediaType: ARRAY OF BYTE);
+VAR p: COSE.Profile; item: COSE.Sign1; n, at: INTEGER; out: ARRAY 64 OF BYTE;
+BEGIN
+  COSE.Defaults(p, COSE.EdDSA, 64); p.content := COSE.Media; Check.Guard(out); n := 5; at := -77;
+  Check.Same(COSE.WriteProtected(p, mediaType, out, n), COSE.InvalidArgument, mediaType, "WriteProtected of a media type"::bytes);
+  Check.That((n = 5) & Check.Guarded(out), mediaType, "nothing is written"::bytes);
+  item.protected.start := 2; item.protected.count := 3;
+  Check.Same(COSE.CheckProtected(message, item, p, mediaType, at), COSE.InvalidArgument, mediaType, "CheckProtected"::bytes);
+  Check.Same(at, -1, mediaType, "errorAt"::bytes)
+END NoMedia;
+
+(* Every writer refuses used outside dst. *)
+PROCEDURE Outside(start: INTEGER);
+VAR p: COSE.Profile; n: INTEGER; out: ARRAY 200 OF BYTE;
+BEGIN
+  COSE.Defaults(p, COSE.EdDSA, 64); Check.Guard(out); n := start;
+  Check.Same(COSE.WriteProtected(p, ""::bytes, out, n), COSE.InvalidRange, "used outside"::bytes, "WriteProtected"::bytes);
+  Check.Same(COSE.WriteToSign(""::bytes, ""::bytes, Body, out, n), COSE.InvalidRange, "used outside"::bytes, "WriteToSign"::bytes);
+  Check.Same(COSE.WriteSign1(""::bytes, ""::bytes, Body, tag, p, scratch, out, n), COSE.InvalidRange,
+             "used outside"::bytes, "WriteSign1"::bytes);
+  Check.That((n = start) & Check.Guarded(out), "used outside"::bytes, "nothing is written"::bytes)
+END Outside;
+
+PROCEDURE Parameters;
+VAR usual, p: COSE.Profile; item: COSE.Sign1; n, at: INTEGER; out: ARRAY 200 OF BYTE; none: ARRAY 1 OF BYTE;
+BEGIN
+  COSE.Defaults(usual, COSE.Ed25519, 64);
+  Check.That((usual.algorithm = -19) & (usual.signature = 64) & (usual.content = COSE.NoContent) & ~usual.bare
+             & (usual.limits.depth = COSE.DefaultDepth) & (usual.limits.items = COSE.DefaultItems)
+             & (usual.limits.keys = COSE.DefaultKeys) & COSE.ValidProfile(usual), "parameters"::bytes, "Defaults"::bytes);
+  Check.Same(COSE.Scratch(usual), 576, "parameters"::bytes, "Scratch"::bytes);
+  Check.Decode(Map, map); Check.Decode("a10132"::bytes, header); Build(usual, WINDOW(header.bytes, 0, header.used));
+  p := usual; p.signature := -1; Unusable(p, "a negative signature length"::bytes);
+  p := usual; p.format := -1; Unusable(p, "a negative format"::bytes);
+  p := usual; p.content := 3; Unusable(p, "an unknown content"::bytes);
+  p := usual; p.content := -1; Unusable(p, "a negative content"::bytes);
+  p := usual; p.limits.depth := 0; Unusable(p, "no depth"::bytes);
+  p := usual; p.limits.policy := {CBOR.Indefinite}; Unusable(p, "indefinite lengths"::bytes);
+  p := usual; p.limits.policy := {CBOR.Sequence}; Unusable(p, "a sequence"::bytes);
+  NoMedia(""::bytes); NoMedia("text"::bytes); NoMedia("/plain"::bytes); NoMedia("text/"::bytes);
+  NoMedia(" text/plain"::bytes); NoMedia("text/plain "::bytes); NoMedia("text/plain\n"::bytes);
+  out[0] := ORD("a"); out[1] := ORD("/"); out[2] := 0C3H; NoMedia(WINDOW(out, 0, 3));
+  Outside(-1); Outside(201);
+
+  (* a media type beside a profile that has none *)
+  Check.Guard(out); n := 5;
+  Check.Same(COSE.WriteProtected(usual, Usual, out, n), COSE.InvalidArgument, "parameters"::bytes, "a media type too many"::bytes);
+  Check.That((n = 5) & Check.Guarded(out), "parameters"::bytes, "nothing is written"::bytes);
+
+  (* scratch: one byte short, and none where none is needed *)
+  Expect.Mark(item); at := -77;
+  Check.Same(COSE.Parse(WINDOW(message, 0, used), usual, WINDOW(scratch, 0, 575), item, at), COSE.ShortScratch,
+             "parameters"::bytes, "Parse with short scratch"::bytes);
+  Check.That(Expect.Marked(item) & (at = -1), "parameters"::bytes, "short scratch changes nothing"::bytes);
+  Check.Same(COSE.WriteSign1(""::bytes, ""::bytes, Body, tag, usual, WINDOW(scratch, 0, 575), out, n), COSE.ShortScratch,
+             "parameters"::bytes, "WriteSign1 with short scratch"::bytes);
+  p := usual; p.limits.policy := {CBOR.Strict}; Check.Same(COSE.Scratch(p), 0, "parameters"::bytes, "no scratch"::bytes);
+  Check.Same(COSE.Parse(WINDOW(message, 0, used), p, WINDOW(none, 0, 0), item, at), COSE.Ok,
+             "parameters"::bytes, "Parse without scratch"::bytes);
+
+  (* a signature of another length, and ranges that are no part of the array *)
+  Check.Same(COSE.WriteSign1(""::bytes, ""::bytes, Body, WINDOW(tag, 0, 63), usual, scratch, out, n), COSE.SignatureLength,
+             "parameters"::bytes, "a short signature"::bytes);
+  Check.That((n = 5) & Check.Guarded(out), "parameters"::bytes, "nothing is written"::bytes);
+  item.protected.start := 1000; item.protected.count := 25; at := -77;
+  Check.Same(COSE.CheckProtected(message, item, usual, ""::bytes, at), COSE.InvalidRange, "parameters"::bytes, "a range outside"::bytes);
+  Check.Same(at, -1, "parameters"::bytes, "errorAt of a range outside"::bytes);
+  item.protected.start := -1; item.protected.count := 3;
+  Check.Same(COSE.CheckProtected(message, item, usual, ""::bytes, at), COSE.InvalidRange, "parameters"::bytes, "a negative start"::bytes)
+END Parameters;
+
+PROCEDURE Run*;
+BEGIN Limits; Neighbours; Sharing; Parameters END Run;
+
+END Laws.

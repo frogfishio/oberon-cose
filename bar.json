@@ -1,0 +1,316 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "PARSE",
+      "statement": "Finds the parts of an untagged COSE_Sign1 as ranges of the caller's bytes, and refuses every other form by name, at the byte, with the result left alone.",
+      "clients": [
+        "tests"
+      ],
+      "faults": [
+        "tag",
+        "unprotected-range",
+        "early-result",
+        "header-offset"
+      ]
+    },
+    {
+      "id": "LABELS",
+      "statement": "Accepts a header label once, in one of the two headers, whatever the order of labels the profile allows.",
+      "clients": [
+        "tests"
+      ],
+      "faults": [
+        "duplicate",
+        "shared",
+        "reread-limits"
+      ]
+    },
+    {
+      "id": "PROFILE",
+      "statement": "Accepts and writes the protected header the caller's profile describes, and no other.",
+      "clients": [
+        "tests"
+      ],
+      "faults": [
+        "any-algorithm",
+        "extra",
+        "header-room",
+        "media-type"
+      ]
+    },
+    {
+      "id": "TOSIGN",
+      "statement": "Gives the exact bytes a signature covers, written whole or not at all, or fed in parts without a copy.",
+      "clients": [
+        "tests"
+      ],
+      "faults": [
+        "empty-header",
+        "feed-order",
+        "tosign-room"
+      ]
+    },
+    {
+      "id": "WRITE",
+      "statement": "Writes a whole message from its parts, or nothing when Parse would refuse them.",
+      "clients": [
+        "tests"
+      ],
+      "faults": [
+        "message-room",
+        "signature-length",
+        "unchecked-map"
+      ]
+    },
+    {
+      "id": "HEAP",
+      "statement": "Allocates nothing: every procedure works in a program built without a heap.",
+      "clients": [
+        "heapfree"
+      ],
+      "faults": [
+        "feed-order-heapfree"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "tests",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "native-heap"
+      ],
+      "says": " checks passed"
+    },
+    {
+      "id": "heapfree",
+      "package": "tests/heapfree",
+      "profiles": [
+        "debug-heap-free",
+        "heap-free"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "tag",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "IF ev.kind = CBOR.Tag THEN status := Tagged",
+      "new": "IF ev.kind = CBOR.Tag THEN status := CBOR.Ready",
+      "caught": {
+        "says": "Parse with the tag is"
+      }
+    },
+    {
+      "id": "unprotected-range",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "found.unprotected.count := at - found.unprotected.start;",
+      "new": "found.unprotected.count := at - found.unprotected.start + 1;",
+      "caught": {
+        "says": "FAIL"
+      }
+    },
+    {
+      "id": "early-result",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "IF status = Ok THEN item := found; at := -1 END",
+      "new": "item := found; IF status = Ok THEN at := -1 END",
+      "caught": {
+        "says": "a refusal leaves item"
+      }
+    },
+    {
+      "id": "header-offset",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "THEN status := WrongType; at := part.start",
+      "new": "THEN status := WrongType; at := 0",
+      "caught": {
+        "says": "errorAt is 0, not"
+      }
+    },
+    {
+      "id": "duplicate",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "ELSIF ~c.keyed & Holds(",
+      "new": "ELSIF c.keyed & Holds(",
+      "caught": {
+        "says": "Parse is 0, not"
+      }
+    },
+    {
+      "id": "shared",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "status := SharedLabel",
+      "new": "status := CBOR.Ready",
+      "caught": {
+        "says": "Parse is 0, not 38"
+      }
+    },
+    {
+      "id": "reread-limits",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "plain.depth := CBOR.MaxDepth; plain.items := CBOR.MaxItems;",
+      "new": "plain.depth := limits.depth; plain.items := limits.items;",
+      "caught": {
+        "says": "FAIL limits: a label in both headers"
+      }
+    },
+    {
+      "id": "any-algorithm",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "OR (label # profile.algorithm) THEN",
+      "new": "OR (label > 0) THEN",
+      "caught": {
+        "says": "CheckProtected is 0, not 40"
+      }
+    },
+    {
+      "id": "extra",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "ELSIF (label = AlgorithmLabel) OR (label = ContentLabel) & (profile.content # NoContent) THEN",
+      "new": "ELSIF (label = AlgorithmLabel) OR (label = ContentLabel) THEN",
+      "caught": {
+        "says": "CheckProtected is"
+      }
+    },
+    {
+      "id": "header-room",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "IF free < n + LEN(mediaType) THEN",
+      "new": "IF free <= n + LEN(mediaType) THEN",
+      "caught": {
+        "says": "WriteProtected is"
+      }
+    },
+    {
+      "id": "media-type",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "RETURN (slash > 0) & (slash < LEN(text) - 1)",
+      "new": "RETURN (slash >= 0) & (slash < LEN(text) - 1)",
+      "caught": {
+        "says": "FAIL /plain: WriteProtected of a media type"
+      }
+    },
+    {
+      "id": "empty-header",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "IF Empty(protected) THEN signed := 0",
+      "new": "IF LEN(protected) = 0 THEN signed := 0",
+      "caught": {
+        "says": "the bytes to sign"
+      }
+    },
+    {
+      "id": "feed-order",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "take(sink, external);",
+      "new": "take(sink, payload);",
+      "caught": {
+        "says": "FeedToSign gives what WriteToSign writes"
+      }
+    },
+    {
+      "id": "tosign-room",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "ELSIF free < f.payloadEnd + signed + LEN(external) + LEN(payload) THEN",
+      "new": "ELSIF free <= f.payloadEnd + signed + LEN(external) + LEN(payload) THEN",
+      "caught": {
+        "says": "WriteToSign is"
+      }
+    },
+    {
+      "id": "message-room",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "(free < size)",
+      "new": "(free <= size)",
+      "caught": {
+        "says": "WriteSign1 is"
+      }
+    },
+    {
+      "id": "signature-length",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "ELSIF LEN(signature) # profile.signature THEN",
+      "new": "ELSIF LEN(signature) > profile.signature THEN",
+      "caught": {
+        "says": "FAIL parameters: a short signature"
+      }
+    },
+    {
+      "id": "unchecked-map",
+      "file": "src/COSE.ob",
+      "client": "tests",
+      "old": "IF status = Ok THEN status := CheckUnprotected(protected, unprotected, profile, scratch) END;",
+      "new": "",
+      "caught": {
+        "says": "WriteSign1 is"
+      }
+    },
+    {
+      "id": "feed-order-heapfree",
+      "file": "src/COSE.ob",
+      "client": "heapfree",
+      "old": "take(sink, external);",
+      "new": "",
+      "caught": {
+        "at": "ASSERT((s.bytes = n) & (s.sum = sum));"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "borrowed": [
+    {
+      "what": "Sign1 examples of the COSE working group",
+      "from": "https://github.com/cose-wg/Examples",
+      "license": "Unlicense",
+      "files": [
+        "tests/vectors/cose-wg",
+        "examples/src/Main.ob"
+      ],
+      "notice": "Sign1 examples of the IETF COSE working group, from cose-wg/Examples at revision 53c9d634333bb4f529d78f5980fffa2667ee2c12. Released into the public domain under the Unlicense, a copy of which is with them."
+    }
+  ],
+  "jobs": [
+    {
+      "id": "payload",
+      "ask": "Standard input holds one line of lowercase hexadecimal: an untagged COSE_Sign1 message whose payload is ASCII text. Its algorithm is EdDSA and its signature has 64 bytes. Print the payload as text on one line, then on a second line `signature not checked`.",
+      "input": "8445a201270300a10442313154546869732069732074686520636f6e74656e742e58407142fd2ff96d56db85bee905a76ba1d0b7321a95c8c4d3607c5781932b7afb8711497dfa751bf40b58b3bcc32300b1487f3db34085eef013bf08f4a44d6fef0d\n",
+      "expect": "This is the content.\nsignature not checked"
+    },
+    {
+      "id": "tosign",
+      "ask": "Standard input holds one line of lowercase hexadecimal: a COSE_Sign1 message with the CBOR tag 18 (the byte d2) before it, with a signature of 64 bytes. The external data that sender and receiver agreed on is, in hexadecimal, 11aa22bb33cc44dd55006699. Print the exact bytes the signature covers, as lowercase hexadecimal on one line.",
+      "input": "d28443a10126a10442313154546869732069732074686520636f6e74656e742e584010729cd711cb3813d8d8e944a8da7111e7b258c9bdca6135f7ae1adbee9509891267837e1e33bd36c150326ae62755c6bd8e540c3e8f92d7d225e8db72b8820b\n",
+      "expect": "846a5369676e61747572653143a101264c11aa22bb33cc44dd5500669954546869732069732074686520636f6e74656e742e"
+    },
+    {
+      "id": "damaged",
+      "ask": "Standard input holds one line of lowercase hexadecimal: an untagged COSE_Sign1 message that should have a signature of 64 bytes, but it may be damaged. If its form is right print `well formed`. Otherwise print `bad at byte N`, where N is the zero-based position in the message at which the library says it is wrong.",
+      "input": "8445a201270300a10442313154546869732069732074686520636f6e74656e742e58407142fd2ff96d56db85bee905a76ba1d0b7321a95c8c4d3607c5781932b7afb8711497dfa751bf40b58b3bcc32300b1487f3db34085eef013bf08f4\n",
+      "expect": "bad at byte 33"
+    }
+  ]
+}

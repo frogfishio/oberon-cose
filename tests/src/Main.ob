@@ -1,0 +1,17 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* Published messages, messages a model builds and damages, and the laws that
+   hold for all of them. Every failure is printed by name. *)
+MODULE Main;
+IMPORT Check, Cases, Laws;
+
+PROCEDURE main(): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  Cases.Run; Laws.Run;
+  IF Check.Report() THEN status := 0 ELSE status := 1 END
+  RETURN status
+END main;
+
+END Main.
